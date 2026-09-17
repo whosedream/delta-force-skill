@@ -1,0 +1,33 @@
+{
+  "market_production": {
+    "source": "kkrb",
+    "station_levels": {
+      "tech_center": null,
+      "workbench": null,
+      "pharmacy_station": null,
+      "armor_bench": null
+    },
+    "metric": "hour",
+    "max_price_age_minutes": 120
+  },
+  "desktop": {
+    "launcher_path": "",
+    "game_root": "",
+    "auto_start": false,
+    "wait_seconds": 240,
+    "width": 2560,
+    "height": 1600
+  },
+  "automation": {
+    "interval_minutes": 30,
+    "start_delay_minutes": 0,
+    "idle_minutes": 5,
+    "defer_when_active": true,
+    "close_game_after_round": true
+  },
+  "sale_test": {
+    "item_name": "",
+    "quantity": 1,
+    "minimum_unit_price": 1
+  }
+}

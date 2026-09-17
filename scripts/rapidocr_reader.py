@@ -17,7 +17,11 @@ def _get_engine():
     if _ocr_engine is None:
         from rapidocr import RapidOCR
 
-        _ocr_engine = RapidOCR()
+        # Leave CPU capacity for the running game; each OCR model owns a pool.
+        _ocr_engine = RapidOCR(params={
+            "EngineConfig.onnxruntime.intra_op_num_threads": 2,
+            "EngineConfig.onnxruntime.inter_op_num_threads": 1,
+        })
     return _ocr_engine
 
 
@@ -115,7 +119,9 @@ def _box_to_rect(box) -> Dict:
 def read_rapidocr_items(screenshot: Image.Image) -> Dict:
     image = screenshot.convert("RGB")
     engine = _get_engine()
-    output = engine(np.array(image))
+    # Game UI text is upright; the orientation classifier can flip numeric
+    # prices upside down and turn a valid total into another number.
+    output = engine(np.array(image), use_cls=False)
     raw_txts = getattr(output, "txts", None)
     raw_scores = getattr(output, "scores", None)
     raw_boxes = getattr(output, "boxes", None)
@@ -140,6 +146,12 @@ def read_rapidocr_value(screenshot: Image.Image, game_id: str, reader_name: str)
     width, height = screenshot.size
     x, y, w, h = _roi_from_config(reader_config, width, height)
     crop = screenshot.crop((x, y, min(width, x + w), min(height, y + h)))
+    if reader_name == "fill_confirm_cost":
+        # The button moves with the number of material rows. Only its total
+        # uses green text; exclude white quantities and individual prices.
+        pixels = np.array(crop.convert("RGB"), dtype=np.int16)
+        green = (pixels[:, :, 1] > 90) & (pixels[:, :, 1] > pixels[:, :, 0] * 1.5) & (pixels[:, :, 1] > pixels[:, :, 2] * 1.2)
+        crop = Image.fromarray(np.where(green, 0, 255).astype(np.uint8)).convert("RGB")
     kind = reader_config.get("kind", "number")
 
     try:
@@ -156,6 +168,11 @@ def read_rapidocr_value(screenshot: Image.Image, game_id: str, reader_name: str)
     texts = [item["text"] for item in ocr.get("items", []) if item.get("text")]
     joined = " ".join(texts).strip() or None
     value = parse_duration_text(joined) if kind == "time" else _parse_number_text(joined)
+    if reader_name == "fill_confirm_cost" and (
+        len(texts) != 1 or not re.fullmatch(r"(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?[kK]?", joined or "")
+        or min((item["score"] for item in ocr["items"]), default=0) < 0.80
+    ):
+        value = None
 
     return {
         "readerName": reader_name,

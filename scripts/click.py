@@ -9,6 +9,7 @@ import win32gui
 
 from scripts.screenshot import get_capture_rect, get_window_rect_dwm
 from scripts.window import get_window_handle
+from scripts.device_activity import INPUT_TAG, assert_input_allowed
 
 
 # Set DPI awareness before any other win32 calls
@@ -42,7 +43,7 @@ class MOUSEINPUT(ctypes.Structure):
         ("mouseData", wintypes.DWORD),
         ("dwFlags", wintypes.DWORD),
         ("time", wintypes.DWORD),
-        ("dwExtraInfo", ctypes.POINTER(wintypes.ULONG)),
+        ("dwExtraInfo", ctypes.c_size_t),
     ]
 
 
@@ -75,26 +76,29 @@ def get_physical_screen_size() -> Tuple[int, int]:
     return width, height
 
 
-def _send_mouse(flags: int, x: int = 0, y: int = 0) -> None:
+def _send_mouse(flags: int, x: int = 0, y: int = 0) -> bool:
     inputs = (INPUT * 1)()
     inputs[0].type = INPUT_MOUSE
     inputs[0].mi.dx = x
     inputs[0].mi.dy = y
     inputs[0].mi.dwFlags = flags
-    user32.SendInput(1, ctypes.byref(inputs), ctypes.sizeof(INPUT))
+    inputs[0].mi.dwExtraInfo = INPUT_TAG
+    return user32.SendInput(1, ctypes.byref(inputs), ctypes.sizeof(INPUT)) == 1
 
 
-def _send_mouse_wheel(delta: int) -> None:
+def _send_mouse_wheel(delta: int) -> bool:
     inputs = (INPUT * 1)()
     inputs[0].type = INPUT_MOUSE
     inputs[0].mi.mouseData = delta
     inputs[0].mi.dwFlags = MOUSEEVENTF_WHEEL
-    user32.SendInput(1, ctypes.byref(inputs), ctypes.sizeof(INPUT))
+    inputs[0].mi.dwExtraInfo = INPUT_TAG
+    return user32.SendInput(1, ctypes.byref(inputs), ctypes.sizeof(INPUT)) == 1
 
 
-def _move_mouse(screen_x: int, screen_y: int) -> None:
+def _move_mouse(screen_x: int, screen_y: int) -> bool:
     normalized_x, normalized_y = normalize_virtual_screen_coords(screen_x, screen_y)
-    _send_mouse(MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK, normalized_x, normalized_y)
+    return _send_mouse(MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK,
+                       normalized_x, normalized_y)
 
 
 def normalize_virtual_screen_coords(screen_x: int, screen_y: int) -> Tuple[int, int]:
@@ -174,32 +178,37 @@ def get_window_info(window_title: str) -> Optional[dict]:
 
 def activate_window(hwnd: int) -> bool:
     """Activate window to foreground"""
+    assert_input_allowed()
     try:
-        win32gui.ShowWindow(hwnd, win32con.SW_RESTORE)
-        win32gui.SetForegroundWindow(hwnd)
+        if win32gui.IsIconic(hwnd):
+            win32gui.ShowWindow(hwnd, win32con.SW_RESTORE)
+        if win32gui.GetForegroundWindow() != hwnd:
+            win32gui.SetForegroundWindow(hwnd)
         time.sleep(0.05)
-        return True
+        return win32gui.GetForegroundWindow() == hwnd
     except Exception:
         return False
 
 
 def click_foreground_sendinput(x: int, y: int) -> bool:
     """Click in foreground using SendInput"""
+    assert_input_allowed()
     if x == 0 and y == 0:
         return False
     
     normalized_x, normalized_y = normalize_virtual_screen_coords(x, y)
-    _send_mouse(MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK, normalized_x, normalized_y)
-    time.sleep(0.01)
+    if not _send_mouse(MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK,
+                       normalized_x, normalized_y):
+        return False
+    time.sleep(0.1)
     
     # Left button down
-    _send_mouse(MOUSEEVENTF_LEFTDOWN)
+    if not _send_mouse(MOUSEEVENTF_LEFTDOWN):
+        return False
     time.sleep(0.02 + random.random() * 0.01)
     
     # Left button up
-    _send_mouse(MOUSEEVENTF_LEFTUP)
-    
-    return True
+    return _send_mouse(MOUSEEVENTF_LEFTUP)
 
 
 def click_background(hwnd: int, x: int, y: int) -> bool:
@@ -229,13 +238,15 @@ def click(x: int, y: int, window_title: str, background: bool = False) -> bool:
     Returns:
         Success boolean
     """
+    assert_input_allowed()
     hwnd = get_window_handle(window_title)
     if not hwnd:
         print(f'[click] Window not found: "{window_title}"')
         return False
 
     if not background:
-        activate_window(hwnd)
+        if not activate_window(hwnd):
+            return False
 
     rect = wait_for_clickable_rect(hwnd)
     if not rect:
@@ -263,13 +274,15 @@ def click(x: int, y: int, window_title: str, background: bool = False) -> bool:
 
 def scroll(x: int, y: int, window_title: str, wheel_delta: int = -720, background: bool = False) -> bool:
     """Scroll at a client coordinate. Negative delta scrolls down."""
+    assert_input_allowed()
     hwnd = get_window_handle(window_title)
     if not hwnd:
         print(f'[scroll] Window not found: "{window_title}"')
         return False
 
     if not background:
-        activate_window(hwnd)
+        if not activate_window(hwnd):
+            return False
 
     rect = wait_for_clickable_rect(hwnd)
     if not rect:
@@ -292,10 +305,10 @@ def scroll(x: int, y: int, window_title: str, wheel_delta: int = -720, backgroun
         except Exception:
             return False
 
-    _move_mouse(left + x, top + y)
+    if not _move_mouse(left + x, top + y):
+        return False
     time.sleep(0.04 + random.random() * 0.02)
-    _send_mouse_wheel(wheel_delta)
-    return True
+    return _send_mouse_wheel(wheel_delta)
 
 
 def right_click(x: int, y: int, window_title: Optional[str] = None, background: bool = False) -> bool:

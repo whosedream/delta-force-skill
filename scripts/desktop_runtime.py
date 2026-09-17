@@ -1,0 +1,258 @@
+"""Desktop configuration and launcher-to-lobby startup."""
+
+import argparse
+import json
+import subprocess
+import time
+from contextlib import contextmanager
+from datetime import datetime
+from pathlib import Path
+
+from scripts.config import load_config
+from scripts.device_activity import assert_input_allowed
+
+DEFAULTS = {
+    "launcher_path": "", "game_root": "", "auto_start": False,
+    "wait_seconds": 240, "width": 2560, "height": 1600,
+}
+
+
+@contextmanager
+def operation_lock():
+    """One input-producing worker per project, including separate control panels."""
+    import msvcrt
+    path = Path(__file__).resolve().parent.parent / "logs" / "desktop.lock"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("a+b") as handle:
+        handle.seek(0)
+        try:
+            msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+        except OSError as exc:
+            raise RuntimeError("已有任务正在使用游戏，请等待其结束再操作。") from exc
+        try:
+            yield
+        finally:
+            handle.seek(0)
+            msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
+
+
+def settings():
+    return {**DEFAULTS, **load_config().get("desktop", {})}
+
+
+def validate_paths(options):
+    launcher = Path(options["launcher_path"])
+    game_root = Path(options["game_root"])
+    if not launcher.is_file() or launcher.suffix.lower() != ".exe":
+        raise ValueError("请选择实际存在的官方启动器或 WeGame .exe 文件。")
+    client = game_root / "DeltaForce" / "Binaries" / "Win64" / "DeltaForceClient-Win64-Shipping.exe"
+    if not client.is_file():
+        raise ValueError("游戏目录不正确：应选择包含 DeltaForce 文件夹的目录。")
+    if not 30 <= int(options["wait_seconds"]) <= 900:
+        raise ValueError("启动等待时间应为 30–900 秒。")
+    if int(options["width"]) <= 0 or int(options["height"]) <= 0:
+        raise ValueError("游戏画面宽高必须为正整数。")
+    return launcher, client
+
+
+def check_environment():
+    import ctypes
+    from scripts.games import delta_force as game
+    from scripts.window import get_window_info
+
+    options = settings()
+    launcher, client = validate_paths(options)
+    window = get_window_info(game.WINDOW_TITLE)
+    return {"launcher": str(launcher), "client": str(client),
+            "administrator": bool(ctypes.windll.shell32.IsUserAnAdmin()),
+            "gameWindow": window,
+            "expectedSize": [options["width"], options["height"]]}
+
+
+def check_game_size():
+    import win32api
+    import win32con
+    import win32gui
+    from scripts.window import activate_window, get_window_info
+
+    options = settings()
+    if not activate_window("三角洲行动"):
+        raise RuntimeError("游戏窗口无法恢复或激活，请先恢复游戏窗口。")
+    window = get_window_info("三角洲行动")
+    if not window:
+        raise RuntimeError("未找到游戏窗口。")
+    actual = (window["width"], window["height"])
+    expected = (int(options["width"]), int(options["height"]))
+    if actual != expected:
+        hwnd = window["hwnd"]
+        if not win32gui.GetWindowLong(hwnd, win32con.GWL_STYLE) & win32con.WS_CAPTION:
+            raise RuntimeError(f"游戏客户区为 {actual}，配置为 {expected}；全屏模式无法调整窗口，请改为窗口模式。")
+        left, top, right, bottom = win32gui.GetWindowRect(hwnd)
+        width = expected[0] + (right - left - actual[0])
+        height = expected[1] + (bottom - top - actual[1])
+        monitor = win32api.GetMonitorInfo(win32api.MonitorFromWindow(hwnd))["Work"]
+        x1, y1, x2, y2 = monitor
+        if width > x2 - x1 or height > y2 - y1:
+            raise RuntimeError(f"配置的窗口 {expected} 超出当前桌面工作区 {x2-x1}×{y2-y1}，请在助手里调小画面尺寸。")
+        assert_input_allowed()
+        win32gui.SetWindowPos(hwnd, 0, x1 + (x2-x1-width)//2, y1 + (y2-y1-height)//2,
+                              width, height, win32con.SWP_NOZORDER | win32con.SWP_NOACTIVATE)
+        time.sleep(0.5)
+        window = get_window_info("三角洲行动")
+        if (window["width"], window["height"]) != expected:
+            raise RuntimeError(f"游戏未接受窗口尺寸 {expected}，停止后续点击。")
+        print(f"已自动调整游戏客户区：{actual} → {expected}。", flush=True)
+    return window
+
+
+def ensure_game():
+    assert_input_allowed()
+    from scripts.games import delta_force as game
+    from scripts.games import wegame_delta_force as launcher_ui
+    from scripts.rapidocr_reader import read_rapidocr_items
+    from scripts.screenshot import ScreenshotNotReadyError
+    from scripts.window import activate_window, get_window_info
+
+    options = settings()
+    executable, _ = validate_paths(options)
+    if get_window_info(game.WINDOW_TITLE):
+        print("游戏已运行，检查大厅状态。", flush=True)
+    else:
+        hwnd = launcher_ui._find_visible_window_by_process_name(executable.name)
+        if not hwnd:
+            assert_input_allowed()
+            subprocess.Popen([str(executable)], cwd=str(executable.parent))
+            print("已打开启动器；等待开始游戏按钮。登录失效时请手动登录。", flush=True)
+        else:
+            print(f"使用现有启动器窗口 {hwnd}；恢复到前台后识别开始按钮。", flush=True)
+
+    deadline = time.monotonic() + int(options["wait_seconds"])
+    diagnostic_path = Path(__file__).resolve().parent.parent / "logs" / "startup" / datetime.now().strftime("%Y%m%d_%H%M%S_%f")
+    diagnostic_path.mkdir(parents=True, exist_ok=True)
+    next_report = 0
+    last_state = "等待启动器窗口"
+    launch_clicked = False
+    launch_click_attempts = 0
+    last_launch_click_at = 0.0
+    entry_clicked = False
+    mode_clicked = False
+    while time.monotonic() < deadline:
+        report_due = time.monotonic() >= next_report
+        if any(window["title"] == "安全功能提示" for window in launcher_ui._visible_windows()):
+            raise RuntimeError("游戏出现安全功能提示，请手动查看并处理；自动操作已停止。")
+        if get_window_info(game.WINDOW_TITLE):
+            if not activate_window(game.WINDOW_TITLE):
+                if report_due:
+                    last_state = "游戏窗口已出现，等待恢复到前台"
+                    print(last_state, flush=True)
+                    next_report = time.monotonic() + 15
+                time.sleep(3)
+                continue
+            # Mode changes can recreate the window at half the desktop size.
+            check_game_size()
+            try:
+                result = game.enter_game_by_tab_prompt()
+            except ScreenshotNotReadyError as exc:
+                last_state = str(exc)
+                print(last_state, flush=True)
+                time.sleep(3)
+                continue
+            if result["success"]:
+                print("已核实进入游戏大厅。", flush=True)
+                return {"success": True, "launched": launch_clicked, "enteredLobby": True}
+            texts = result.get("ocrTexts", result.get("afterOcrTexts", []))
+            if report_due:
+                last_state = f"游戏加载/登录页面：{result.get('reason', '等待大厅')}；识别文字：{texts}"
+                print(last_state, flush=True)
+                next_report = time.monotonic() + 15
+            if not mode_clicked and any("烽火地带" in text for text in texts) and any("前往游玩" in text for text in texts):
+                # Loading can stay black after this click. The main loop owns
+                # the next observation and verifies the lobby before success.
+                selected = game.click_text_by_ocr("前往游玩", capture_after=False)
+                if not selected.get("clicked"):
+                    if selected.get("found") is False:
+                        last_state = "模式选择页面正在转场，尚未点击；等待按钮重新可见。"
+                        print(last_state, flush=True)
+                        time.sleep(3)
+                        continue
+                    raise RuntimeError("无法进入烽火地带模式。")
+                mode_clicked = True
+                print("已选择烽火地带，等待大厅。", flush=True)
+        elif launch_click_attempts < 2 and (
+            not launch_click_attempts or time.monotonic() - last_launch_click_at >= 20
+        ):
+            hwnd = launcher_ui._find_visible_window_by_process_name(executable.name)
+            if hwnd:
+                image, _ = launcher_ui._capture_hwnd(hwnd)
+                if image is not None:
+                    items = read_rapidocr_items(image)["items"]
+                    texts = [item["text"] for item in items]
+                    if report_due:
+                        image.save(diagnostic_path / "launcher.png")
+                        last_state = f"启动器窗口 {hwnd}，画面 {image.size}，识别文字：{texts}"
+                        (diagnostic_path / "launcher.txt").write_text(last_state, encoding="utf-8")
+                        print(last_state, flush=True)
+                        next_report = time.monotonic() + 15
+                    if any(marker in text for text in texts for marker in ("扫码登录", "请输入密码", "二维码登录")):
+                        raise RuntimeError("启动器需要登录，请手动完成登录后重新启动任务。")
+                    matches = [item for item in items if item["text"].strip() in ("开始游戏", "启动", "进入游戏")]
+                    if len(matches) == 1:
+                        box = matches[0]["box"]
+                        if not launcher_ui._click_hwnd_client(hwnd, int(box["x"]), int(box["y"])):
+                            raise RuntimeError("无法点击启动按钮，请检查启动器和脚本权限。")
+                        launch_clicked = True
+                        launch_click_attempts += 1
+                        last_launch_click_at = time.monotonic()
+                        print(f"已点击开始游戏（{launch_click_attempts}/2）；等待加载并进入大厅。", flush=True)
+                    elif not entry_clicked and executable.name.lower() == "wegame.exe":
+                        entries = [item for item in items if item["text"].strip() == "三角洲行动"]
+                        if len(entries) == 1:
+                            box = entries[0]["box"]
+                            if not launcher_ui._click_hwnd_client(hwnd, int(box["x"]), int(box["y"])):
+                                raise RuntimeError("无法打开 WeGame 中的三角洲页面。")
+                            entry_clicked = True
+        time.sleep(3)
+    raise TimeoutError(f"启动等待超时：{last_state}。诊断记录：{diagnostic_path}；不会重复点击启动。")
+
+
+def close_game():
+    """Request a normal exit only from a verified base, never terminate a process."""
+    import psutil
+    import win32con
+    import win32gui
+    import win32process
+    from scripts.games import delta_force as game
+    from scripts.window import get_window_handle
+
+    assert_input_allowed()
+    hwnd = get_window_handle(game.WINDOW_TITLE)
+    if not hwnd:
+        return {"closed": True, "alreadyClosed": True}
+    check_game_size()
+    if not game.check_game_safe_for_automation()["safe"]:
+        # A failed listing can leave its modal open. The navigation helper
+        # verifies the manufacturing page before this normal exit proceeds.
+        from scripts.auto_trade import return_to_manufacturing
+        return_to_manufacturing()
+    _, pid = win32process.GetWindowThreadProcessId(hwnd)
+    process = psutil.Process(pid)
+    assert_input_allowed()
+    win32gui.PostMessage(hwnd, win32con.WM_CLOSE, 0, 0)
+    try:
+        process.wait(timeout=30)
+    except psutil.TimeoutExpired as exc:
+        raise RuntimeError("游戏未响应正常退出请求，仍在运行；请检查退出提示。未强制终止。") from exc
+    return {"closed": True, "pid": pid}
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("action", choices=("check", "launch", "close"))
+    args = parser.parse_args()
+    result = {"check": check_environment, "launch": ensure_game, "close": close_game}[args.action]()
+    print(json.dumps(result, ensure_ascii=False, indent=2), flush=True)
+
+
+if __name__ == "__main__":
+    with operation_lock():
+        main()

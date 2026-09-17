@@ -1,0 +1,148 @@
+import unittest
+from unittest.mock import Mock, patch
+from PIL import Image
+from scripts.games import delta_force as game
+
+class BaseEntryTests(unittest.TestCase):
+    def test_base_pause_menu_is_closed_before_using_tab_prompt_behind_it(self):
+        with patch.multiple(game,
+            take_screenshot=Mock(return_value='frame.png'), _load_screenshot=Mock(),
+            _ocr_texts=Mock(return_value=['离开特勤处','退出游戏','Tab','开始游戏']),
+            activate_window=Mock(return_value=True), press_key=Mock(return_value=True),
+        ), patch.object(game.time,'sleep'):
+            self.assertEqual(game.enter_game_by_tab_prompt()['reason'],'base_pause_dismissed')
+            game.press_key.assert_called_once_with('esc')
+
+    def test_verified_manufacturing_menu_sends_no_extra_space_before_production(self):
+        with patch.multiple(game,
+            ensure_game_window_front=Mock(return_value={'success':True}),
+            check_game_safe_for_automation=Mock(return_value={'safe':True}),
+            dismiss_possible_reward_overlay=Mock(),
+            produce_station_item=Mock(return_value={'success':True}),
+            _ensure_teqinchu_overview=Mock(return_value=({'success':True},[])),
+            take_screenshot=Mock(return_value='frame.png'),
+        ), patch.object(game.time,'sleep'):
+            self.assertTrue(game.produce_station_items({'workbench':'test item'})['success'])
+            game.dismiss_possible_reward_overlay.assert_not_called()
+            game.produce_station_item.assert_called_once()
+
+    def test_manufacturing_tab_transition_is_reobserved_without_extra_click(self):
+        with patch.multiple(game,
+            check_teqinchu_overview=Mock(side_effect=[{'success':False},{'success':False},{'success':True}]),
+            check_teqinchu_idle_slot=Mock(return_value={'success':False}),
+            enter_game_by_tab_prompt=Mock(return_value={'success':True}),
+            detect_text_by_ocr=Mock(return_value={'found':True,'bestMatch':{'matchType':'exact'}}),
+            click_text_by_ocr=Mock(return_value={'clicked':True}),
+        ), patch.object(game.time,'sleep'):
+            self.assertTrue(game.check_game_safe_for_automation()['safe'])
+            game.click_text_by_ocr.assert_called_once_with('特勤处')
+
+    def test_duty_report_uses_visible_skip_prompt_without_claim_click(self):
+        with patch.multiple(game,
+            take_screenshot=Mock(return_value='frame.png'),
+            _load_screenshot=Mock(return_value=Image.new('RGB',(1920,1080))),
+            _ocr_texts=Mock(side_effect=[['执勤报道','领取'],['跳过']]),
+            activate_window=Mock(return_value=True), press_key=Mock(return_value=True), click=Mock(),
+        ), patch.object(game.time,'sleep'):
+            self.assertEqual(game.enter_game_by_tab_prompt()['reason'],'intro_skipped')
+            game.press_key.assert_called_once_with('space')
+            game.click.assert_not_called()
+
+    def test_special_operation_promotion_is_skipped_without_starting_match(self):
+        with patch.multiple(game,
+            take_screenshot=Mock(return_value='frame.png'),
+            _load_screenshot=Mock(return_value=Image.new('RGB',(2560,1600))),
+            _ocr_texts=Mock(side_effect=[['特別行动','开始行动','跳过'],['跳过']]),
+            activate_window=Mock(return_value=True), press_key=Mock(return_value=True), click=Mock(),
+        ), patch.object(game.time,'sleep'):
+            self.assertEqual(game.enter_game_by_tab_prompt()['reason'],'intro_skipped')
+            game.press_key.assert_called_once_with('space')
+            game.click.assert_not_called()
+
+    def test_explicit_intro_skip_uses_space(self):
+        with patch.multiple(game,
+            take_screenshot=Mock(return_value='frame.png'),
+            _load_screenshot=Mock(return_value=Image.new('RGB',(2560,1600))),
+            _ocr_texts=Mock(side_effect=[['GLOBAL THREAT INITIATIVE','跳过'],['跳过']]),
+            activate_window=Mock(return_value=True), press_key=Mock(return_value=True),
+        ), patch.object(game.time,'sleep'):
+            self.assertEqual(game.enter_game_by_tab_prompt()['reason'],'intro_skipped')
+            game.press_key.assert_called_once_with('space')
+
+    def test_loading_after_promotion_is_reobserved_before_manufacturing(self):
+        with patch.multiple(game,
+            check_teqinchu_overview=Mock(side_effect=[{'success':False},{'success':True}]),
+            check_teqinchu_idle_slot=Mock(return_value={'success':False}),
+            enter_game_by_tab_prompt=Mock(side_effect=[
+                {'success':False,'reason':'promotion_dismissed'},
+                {'success':False,'reason':'tab_start_prompt_not_found'},
+                {'success':True}]),
+            detect_text_by_ocr=Mock(return_value={'found':True,'bestMatch':{'matchType':'exact'}}),
+            click_text_by_ocr=Mock(return_value={'clicked':True}),
+        ), patch.object(game.time,'sleep'):
+            self.assertTrue(game.check_game_safe_for_automation()['safe'])
+            self.assertEqual(game.enter_game_by_tab_prompt.call_count,3)
+
+    def test_login_promotion_only_uses_continue_not_acquire(self):
+        with patch.multiple(game,
+            take_screenshot=Mock(return_value='frame.png'),
+            _load_screenshot=Mock(return_value=Image.new('RGB',(2560,1600))),
+            _ocr_texts=Mock(side_effect=[['登录即领','前往参与'],['继续']]),
+            activate_window=Mock(return_value=True), press_key=Mock(return_value=True), click=Mock(),
+        ), patch.object(game.time,'sleep'):
+            r=game.enter_game_by_tab_prompt()
+            self.assertEqual(r['reason'],'promotion_dismissed')
+            self.assertFalse(r['success'])
+            game.press_key.assert_called_once_with('space')
+            game.click.assert_not_called()
+
+    def test_small_tab_key_is_read_in_enlarged_prompt_region(self):
+        with patch.multiple(game,
+            take_screenshot=Mock(return_value='frame.png'),
+            _load_screenshot=Mock(return_value=Image.new('RGB',(2560,1600))),
+            _ocr_texts=Mock(side_effect=[['研发部门'],['开始游戏','Tab'],['特勤处','交易行']]),
+            activate_window=Mock(return_value=True), press_key=Mock(return_value=True),
+        ), patch.object(game.time,'sleep'):
+            self.assertTrue(game.enter_game_by_tab_prompt()['success'])
+            crop=game._ocr_texts.call_args_list[1].args[0]
+            self.assertEqual(crop.size,(1152,432))
+            game.press_key.assert_called_once_with('tab')
+
+    def test_department_signs_are_not_lobby_menus(self):
+        self.assertFalse(game._texts_have_lobby_markers(['医疗部门','研发部门','Tab 开始游戏']))
+        self.assertFalse(game._texts_have_lobby_markers(['仓库']))
+        self.assertTrue(game._texts_have_lobby_markers(['交易行','特勤处','仓库']))
+
+    def test_base_prompt_opens_menu_without_center_mouse_click(self):
+        with patch.multiple(game,
+            take_screenshot=Mock(return_value='frame.png'), _load_screenshot=Mock(),
+            _ocr_texts=Mock(side_effect=[['医疗部门','研发部门','Tab','开始游戏'],['特勤处','交易行','仓库']]),
+            activate_window=Mock(return_value=True), press_key=Mock(return_value=True), click=Mock(),
+        ), patch.object(game.time,'sleep'):
+            result=game.enter_game_by_tab_prompt()
+            self.assertTrue(result['success'])
+            game.press_key.assert_called_once_with('tab')
+            game.click.assert_not_called()
+
+    def test_unknown_scene_sends_no_keys(self):
+        with patch.multiple(game,
+            take_screenshot=Mock(return_value='frame.png'),
+            _load_screenshot=Mock(return_value=Image.new('RGB',(2560,1600))),
+            _ocr_texts=Mock(return_value=['研发部门','撤离倒计时']), press_key=Mock(), activate_window=Mock(),
+        ):
+            self.assertFalse(game.enter_game_by_tab_prompt()['success'])
+            game.press_key.assert_not_called()
+            game.activate_window.assert_not_called()
+
+    def test_tab_alone_does_not_make_manufacturing_safe(self):
+        with patch.multiple(game,
+            check_teqinchu_overview=Mock(return_value={'success':False}),
+            check_teqinchu_idle_slot=Mock(return_value={'success':False}),
+            enter_game_by_tab_prompt=Mock(return_value={'success':True}),
+            detect_text_by_ocr=Mock(return_value={'found':False}),
+            detect_button=Mock(return_value={'found':False}), click_text_by_ocr=Mock(),
+        ):
+            self.assertFalse(game.check_game_safe_for_automation()['safe'])
+            game.click_text_by_ocr.assert_not_called()
+
+if __name__=='__main__':unittest.main()

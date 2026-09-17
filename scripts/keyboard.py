@@ -4,6 +4,7 @@ from typing import Optional
 import win32api
 import win32con
 import win32gui
+from scripts.device_activity import INPUT_TAG, assert_input_allowed
 
 
 VK_CODES = {
@@ -29,6 +30,7 @@ def get_vk_code(key_name: str) -> Optional[int]:
 
 
 def key_down(key_name: str, hwnd: Optional[int] = None) -> bool:
+    assert_input_allowed()
     vk = get_vk_code(key_name)
     if vk is None:
         print(f"[keyboard] Unknown key: {key_name}")
@@ -36,7 +38,7 @@ def key_down(key_name: str, hwnd: Optional[int] = None) -> bool:
     if hwnd:
         win32gui.PostMessage(hwnd, win32con.WM_KEYDOWN, vk, 0)
     else:
-        win32api.keybd_event(vk, 0, 0, 0)
+        win32api.keybd_event(vk, 0, 0, INPUT_TAG)
     return True
 
 
@@ -47,7 +49,7 @@ def key_up(key_name: str, hwnd: Optional[int] = None) -> bool:
     if hwnd:
         win32gui.PostMessage(hwnd, win32con.WM_KEYUP, vk, 0)
     else:
-        win32api.keybd_event(vk, 0, win32con.KEYEVENTF_KEYUP, 0)
+        win32api.keybd_event(vk, 0, win32con.KEYEVENTF_KEYUP, INPUT_TAG)
     return True
 
 

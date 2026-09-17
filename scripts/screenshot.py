@@ -1,3 +1,4 @@
+from scripts.device_activity import assert_input_allowed
 import ctypes
 import os
 import time
@@ -31,6 +32,10 @@ dwmapi = ctypes.windll.dwmapi
 user32 = ctypes.windll.user32
 gdi32 = ctypes.windll.gdi32
 _last_screenshot_cleanup_at: Optional[datetime] = None
+
+
+class ScreenshotNotReadyError(RuntimeError):
+    """A live capture stayed black; it cannot support UI decisions."""
 
 
 class RECT(ctypes.Structure):
@@ -229,6 +234,7 @@ def capture_window_by_title(window_title: str) -> Optional[Image.Image]:
     if not hwnd:
         return None
     if win32gui.IsIconic(hwnd):
+        assert_input_allowed()
         win32gui.ShowWindow(hwnd, win32con.SW_RESTORE)
         time.sleep(0.3)
     rect = get_window_client_rect_dwm(hwnd)
@@ -247,6 +253,7 @@ def capture_window_with_rect(window_title: str) -> Tuple[Optional[Image.Image], 
     if not hwnd:
         return None, None
     if win32gui.IsIconic(hwnd):
+        assert_input_allowed()
         win32gui.ShowWindow(hwnd, win32con.SW_RESTORE)
         time.sleep(0.3)
     rect = get_window_client_rect_dwm(hwnd)
@@ -268,6 +275,7 @@ def capture_delta_force_window() -> Optional[Image.Image]:
         if hwnd:
             # Check if window is visible and not iconic
             if win32gui.IsIconic(hwnd):
+                assert_input_allowed()
                 win32gui.ShowWindow(hwnd, win32con.SW_RESTORE)
                 time.sleep(0.3)
             
@@ -316,6 +324,7 @@ def capture_window_by_process_name(process_name: str = "DeltaForceClient-Win64-S
         # Use the first visible window
         target_hwnd = found_hwnds[0]
         if win32gui.IsIconic(target_hwnd):
+            assert_input_allowed()
             win32gui.ShowWindow(target_hwnd, win32con.SW_RESTORE)
             time.sleep(0.3)
         rect = get_window_client_rect_dwm(target_hwnd)
@@ -338,6 +347,7 @@ def take_screenshot(window_title: str = "三角洲行动") -> Tuple[Optional[Ima
         return capture_delta_force_window(), None
     
     if win32gui.IsIconic(hwnd):
+        assert_input_allowed()
         win32gui.ShowWindow(hwnd, win32con.SW_RESTORE)
         time.sleep(0.3)
     
@@ -370,9 +380,20 @@ def take_screenshot(window_title: str = "三角洲行动") -> str:
     The older implementation returned an in-memory image tuple. The CLI and game
     flows expect a saved path, so this final definition keeps that public API.
     """
-    image = capture_window_by_title(window_title)
-    if image is None:
-        image = capture_delta_force_window()
-    if image is None:
-        raise RuntimeError(f'Unable to capture window: "{window_title}"')
-    return save_screenshot(image, window_title)
+    for attempt in range(9):
+        image = capture_window_by_title(window_title)
+        if image is None:
+            image = capture_delta_force_window()
+        if image is None:
+            raise RuntimeError(f'Unable to capture window: "{window_title}"')
+        # Live GDI frames can briefly be black, with only the cursor visible.
+        # Never turn that absence of pixels into a missing-button decision.
+        histogram = image.convert("L").resize((128, 72)).histogram()
+        if sum(histogram[25:]) >= 128 * 72 * 0.01:
+            return save_screenshot(image, window_title)
+        if attempt == 0:
+            print("截图出现黑帧，暂不操作，重新取图。", flush=True)
+        if attempt < 8:
+            time.sleep(0.25)
+    path = save_screenshot(image, window_title)
+    raise ScreenshotNotReadyError(f"游戏截图持续为黑帧，停止页面操作；截图：{path}")

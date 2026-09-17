@@ -173,23 +173,24 @@ def _find_wegame_window_handle() -> Optional[int]:
 
 
 def _activate_hwnd(hwnd: int) -> bool:
-    try:
-        if win32gui.IsIconic(hwnd):
-            win32gui.ShowWindow(hwnd, win32con.SW_RESTORE)
-            time.sleep(0.2)
-        win32gui.ShowWindow(hwnd, win32con.SW_SHOWNORMAL)
-        win32gui.BringWindowToTop(hwnd)
-        try:
-            win32gui.SetForegroundWindow(hwnd)
-        except Exception:
-            pass
-        return True
-    except Exception:
-        return False
+    from scripts.device_activity import assert_input_allowed
+    from scripts.keyboard import press_key
+    assert_input_allowed()
+    if win32gui.IsIconic(hwnd):
+        win32gui.ShowWindow(hwnd, win32con.SW_RESTORE)
+        time.sleep(0.2)
+    if win32gui.GetForegroundWindow() != hwnd:
+        # Tagged input releases Windows' foreground lock after the idle check.
+        press_key("alt", delay_ms=30)
+        assert_input_allowed()
+        win32gui.SetForegroundWindow(hwnd)
+        time.sleep(0.2)
+    return win32gui.GetForegroundWindow() == hwnd
 
 
 def _capture_hwnd(hwnd: int):
-    _activate_hwnd(hwnd)
+    if not _activate_hwnd(hwnd):
+        raise RuntimeError("启动器未能切到前台，停止识别和点击。")
     rect = get_window_client_rect_dwm(hwnd)
     if not rect:
         return None, None
@@ -203,12 +204,8 @@ def _click_hwnd_client(hwnd: int, x: int, y: int) -> bool:
     left, top, right, bottom = rect
     if x < 0 or y < 0 or x >= right - left or y >= bottom - top:
         return False
-    ctypes.windll.user32.SetCursorPos(int(left + x), int(top + y))
-    time.sleep(0.02)
-    ctypes.windll.user32.mouse_event(0x0002, 0, 0, 0, 0)
-    time.sleep(0.03)
-    ctypes.windll.user32.mouse_event(0x0004, 0, 0, 0, 0)
-    return True
+    from scripts.click import click_foreground_sendinput
+    return click_foreground_sendinput(int(left + x), int(top + y))
 
 
 def _click_wegame_ratio(x_ratio: float, y_ratio: float) -> Dict:

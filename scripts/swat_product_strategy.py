@@ -1,4 +1,5 @@
 import http.cookiejar
+from http.client import RemoteDisconnected
 import json
 import re
 from datetime import datetime
@@ -147,8 +148,8 @@ def fetch_swat_product_data(
     cookie = cookie or config.get("cookie")
     version = version or config.get("version")
     swimlane = swimlane or config.get("swimlane")
-    referer = DEFAULT_REFERER
-    api_url = API_URL
+    referer = HOURLY_REFERER if metric == "hourlyProfit" else DEFAULT_REFERER
+    api_url = HOURLY_API_URL if metric == "hourlyProfit" else API_URL
 
     raw = None
     live_version = None
@@ -169,14 +170,16 @@ def fetch_swat_product_data(
             raw = response.read().decode("utf-8", errors="replace")
     except Exception as browser_exc:
         if not cookie or not version:
-            return {"success": False, "reason": "browser_session_failed", "error": str(browser_exc)}
+            return {"success": False, "reason": "browser_session_failed", "error": str(browser_exc),
+                    "retryable": isinstance(browser_exc, (TimeoutError, RemoteDisconnected, ConnectionResetError))}
         payload = parse.urlencode({"version": version}).encode("utf-8")
         req = request.Request(api_url, data=payload, headers=_build_headers(cookie, swimlane), method="POST")
         try:
             with request.urlopen(req, timeout=timeout_seconds) as response:
                 raw = response.read().decode("utf-8", errors="replace")
         except Exception as exc:
-            return {"success": False, "reason": "request_failed", "error": str(exc)}
+            return {"success": False, "reason": "request_failed", "error": str(exc),
+                    "retryable": isinstance(exc, (TimeoutError, RemoteDisconnected, ConnectionResetError))}
 
     try:
         parsed = json.loads(raw)
@@ -209,11 +212,20 @@ def fetch_swat_product_data(
             "snapshotPath": snapshot_path,
         }
 
+    # The hourly endpoint returns one recipe per row; the total endpoint groups recipes.
+    if metric == "hourlyProfit":
+        for product in products:
+            product["itemForge"] = [{
+                "requiredLevel": product["requiredLevel"],
+                "productionTime": product["productionTime"],
+                "hourlyProfit": float(product["profit"]) / float(product["productionTime"]),
+            }]
+
     return {
         "success": True,
         "code": code,
         "message": message,
-        "version": live_version or (parsed.get("data") or {}).get("version"),
+        "version": parsed.get("version") or live_version or (parsed.get("data") or {}).get("version"),
         "products": products,
         "snapshotPath": snapshot_path,
     }

@@ -2,8 +2,10 @@ import time
 from typing import Optional, Tuple
 
 import ctypes
+import psutil
 import win32con
 import win32gui
+import win32process
 
 
 class POINT(ctypes.Structure):
@@ -11,6 +13,14 @@ class POINT(ctypes.Structure):
         ("x", ctypes.c_long),
         ("y", ctypes.c_long),
     ]
+
+
+def _matches_target_process(hwnd: int, window_title: str) -> bool:
+    # The official launcher has the same Chinese title as the game client.
+    if window_title not in ("三角洲行动", "三角洲", "Delta Force", "DeltaForceClient-Win64-Sh"):
+        return True
+    _, pid = win32process.GetWindowThreadProcessId(hwnd)
+    return psutil.Process(pid).name().lower() == "deltaforceclient-win64-shipping.exe"
 
 
 def get_window_handle(window_title: str) -> Optional[int]:
@@ -23,7 +33,7 @@ def get_window_handle(window_title: str) -> Optional[int]:
     
     # Try FindWindow first (sometimes gets the right window)
     hwnd = win32gui.FindWindow(None, window_title)
-    if hwnd:
+    if hwnd and _matches_target_process(hwnd, window_title):
         if win32gui.IsIconic(hwnd):
             return hwnd
         # Verify it's a reasonable window (not way off-screen)
@@ -48,6 +58,8 @@ def get_window_handle(window_title: str) -> Optional[int]:
         if win32gui.IsWindowVisible(hwnd):
             title = win32gui.GetWindowText(hwnd)
             if title and wanted in title.strip().lower():
+                if not _matches_target_process(hwnd, window_title):
+                    return True
                 if win32gui.IsIconic(hwnd):
                     best_hwnd = hwnd
                     best_score = max(best_score, 1)
@@ -110,9 +122,15 @@ def get_window_info(window_title: str) -> Optional[dict]:
 
 
 def activate_window(window_title: str) -> bool:
+    from scripts.device_activity import assert_input_allowed
+    from scripts.keyboard import press_key
+    assert_input_allowed()
     hwnd = get_window_handle(window_title)
     if not hwnd:
         return False
+    if win32gui.GetForegroundWindow() == hwnd:
+        _, _, width, height = win32gui.GetClientRect(hwnd)
+        return width > 0 and height > 0
     restored = False
     foreground = False
     try:
@@ -121,14 +139,13 @@ def activate_window(window_title: str) -> bool:
             time.sleep(0.3)
             restored = True
 
-        # Some games keep a 0x0 client rect immediately after SW_RESTORE.
-        # SW_SHOWNORMAL gives Windows another explicit hint to rehydrate the surface.
-        win32gui.ShowWindow(hwnd, win32con.SW_SHOWNORMAL)
-        time.sleep(0.2)
+        press_key("alt", delay_ms=30)
+        assert_input_allowed()
         win32gui.BringWindowToTop(hwnd)
         try:
             win32gui.SetForegroundWindow(hwnd)
-            foreground = True
+            time.sleep(0.2)
+            foreground = win32gui.GetForegroundWindow() == hwnd
         except Exception:
             foreground = False
     except Exception:
