@@ -5,10 +5,66 @@ from unittest.mock import Mock, patch
 from PIL import Image, ImageDraw
 
 from scripts.games import delta_force as game
+from tests.consensus_fixtures import VERIFIED_SAFE
 from scripts import rapidocr_reader
 
 
 class OverviewRecoveryTests(unittest.TestCase):
+    def test_map_sidebar_labels_are_not_manufacturing_cards(self):
+        for x, expected in ((1520, False), (580, True)):
+            with self.subTest(x=x), patch.multiple(game,
+                _load_screenshot=Mock(return_value=Image.new('RGB', (1920, 1080))),
+                read_rapidocr_items=Mock(return_value={'items': []}),
+                _find_station_anchor=Mock(return_value={'x': x, 'y': 430}),
+            ):
+                result = game.check_teqinchu_overview(screenshot_path='frame.png')
+                self.assertEqual(result['success'], expected)
+
+    def test_overview_idle_is_forwarded_even_without_countdown(self):
+        with patch.object(game, 'read_teqinchu_overview_remaining_times', return_value={
+                'success': False, 'idleStations': ['workbench'], 'screenshotPath': 'frame.png'}):
+            result = game.sync_overview_remaining_times()
+        self.assertEqual(result['idleStations'], ['workbench'])
+
+    def test_overview_identifies_idle_without_additional_ocr(self):
+        image = Image.new('RGB', (1920, 1080))
+        ocr = {'items': [{'text': '空闲中', 'score': 1, 'box': {'x': 100, 'y': 300}}]}
+        with patch.multiple(game,
+            take_screenshot=Mock(return_value='frame.png'), _load_screenshot=Mock(return_value=image),
+            read_rapidocr_items=Mock(return_value=ocr),
+            check_teqinchu_overview=Mock(return_value={'success': True, 'foundStations': {
+                'workbench': {'x': 100, 'y': 100, 'width': 60, 'height': 30}}}),
+        ):
+            result = game.read_teqinchu_overview_remaining_times()
+            self.assertEqual(result['idleStations'], ['workbench'])
+            game.read_rapidocr_items.assert_called_once()
+
+    def test_station_completion_reuses_one_frame_ocr(self):
+        image=Image.new('RGB',(1920,1080))
+        with patch.multiple(game,
+            take_screenshot=Mock(return_value='frame.png'), _load_screenshot=Mock(return_value=image),
+            read_rapidocr_items=Mock(return_value={'items':[]}),
+            _find_station_anchor=Mock(return_value={'x':583,'y':617,'width':67,'height':28}),
+            _find_yellow_complete_badge=Mock(return_value={'found':True}),
+            _find_yellow_slot_highlight=Mock(return_value=None),
+            find_all_template_matches=Mock(return_value=[]),
+            _station_due_for_collect=Mock(return_value=(False,None)),
+        ):
+            self.assertTrue(game.check_station_complete('armor_bench')['complete'])
+            game.read_rapidocr_items.assert_called_once()
+
+    def test_target_idle_check_cannot_use_another_station_slot(self):
+        image=Image.new('RGB',(1920,1080))
+        ocr={'items':[{'text':'空闲中','score':1,'box':{'x':150,'y':400}}]}
+        for x, expected in ((600,False),(150,True)):
+            with self.subTest(x=x), patch.multiple(game,
+                take_screenshot=Mock(return_value='frame.png'), _load_screenshot=Mock(return_value=image),
+                read_rapidocr_items=Mock(return_value=ocr),
+                _find_station_anchor=Mock(return_value={'x':x,'y':200,'width':100,'height':30}),
+            ):
+                self.assertEqual(game.check_teqinchu_idle_slot(station_name='workbench')['success'],expected)
+                game.read_rapidocr_items.assert_called_once()
+
     def test_idle_detection_avoids_four_repeated_full_frame_reads(self):
         for slots, calls in (([], 0), ([{"x": 1}], 1)):
             with self.subTest(slots=slots), patch.multiple(game,
@@ -89,6 +145,15 @@ class CompletionBadgeTests(unittest.TestCase):
 
 
 class RecipeSelectionTests(unittest.TestCase):
+    def test_transaction_deadline_stops_before_scanning_another_recipe(self):
+        from scripts.round_runtime import RoundTimeout
+        with patch.object(game, '_station_has_active_production', return_value=(False, None)), \
+             patch('scripts.round_runtime.require_transaction', side_effect=RoundTimeout('deadline')), \
+             patch.object(game, 'evaluate_production_item') as evaluate:
+            with self.assertRaises(RoundTimeout):
+                game.produce_station_item('armor_bench', 'DICH 训练头盔')
+        evaluate.assert_not_called()
+
     def test_price_change_confirm_roi_covers_live_dialog_button(self):
         image = Image.new("RGB", (1920, 1080), (15, 25, 30))
         ImageDraw.Draw(image).rectangle((826, 728, 1094, 780), fill=(15, 150, 100))
@@ -115,7 +180,7 @@ class RecipeSelectionTests(unittest.TestCase):
         with patch.multiple(game,
             _station_has_active_production=Mock(return_value=(False, None)),
             evaluate_production_item=Mock(return_value={"profitKnown": True, "expectedProfit": 100, "outputQuantity": 180}),
-            _ensure_teqinchu_overview=Mock(return_value=({}, [])),
+            ensure_manufacturing=Mock(return_value=VERIFIED_SAFE),
             check_station_state=Mock(return_value={"state": "idle"}),
             click_station_idle_slot=Mock(return_value={"clicked": True}),
             click_item_by_ocr_text=Mock(return_value={"clicked": True}),
@@ -139,7 +204,7 @@ class RecipeSelectionTests(unittest.TestCase):
         with patch.multiple(game,
             _station_has_active_production=Mock(return_value=(False, None)),
             evaluate_production_item=Mock(return_value={"profitKnown": True, "expectedProfit": 100, "outputQuantity": 1}),
-            _ensure_teqinchu_overview=Mock(return_value=({}, [])),
+            ensure_manufacturing=Mock(return_value=VERIFIED_SAFE),
             check_station_state=Mock(return_value={"state": "idle"}),
             click_station_idle_slot=Mock(return_value={"clicked": True}),
             click_item_by_ocr_text=Mock(return_value={"clicked": True}),
@@ -208,7 +273,7 @@ class RecipeSelectionTests(unittest.TestCase):
             with self.subTest(texts=texts), patch.multiple(game,
                 _station_has_active_production=Mock(return_value=(False, None)),
                 evaluate_production_item=Mock(return_value={"profitKnown": True, "expectedProfit": 100}),
-                _ensure_teqinchu_overview=Mock(return_value=({}, [])),
+                ensure_manufacturing=Mock(return_value=VERIFIED_SAFE),
                 check_station_state=Mock(return_value={"state": "idle"}),
                 click_station_idle_slot=Mock(return_value={"clicked": True}),
                 click_item_by_ocr_text=Mock(return_value={"clicked": True}),

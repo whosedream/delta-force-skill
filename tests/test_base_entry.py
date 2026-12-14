@@ -4,9 +4,52 @@ from PIL import Image
 from scripts.games import delta_force as game
 
 class BaseEntryTests(unittest.TestCase):
+    def test_return_to_action_promotion_continues_only_with_bottom_prompt(self):
+        for bottom, should_press in ((['继续'], True), ([], False)):
+            with self.subTest(bottom=bottom), patch.multiple(game,
+                take_screenshot=Mock(return_value='return-promotion.png'),
+                _load_screenshot=Mock(return_value=Image.new('RGB', (1920,1080))),
+                _ocr_texts=Mock(side_effect=[['重返行动','烽火地带，连接通信...','前往领取','继续'], bottom, []]),
+                activate_window=Mock(return_value=True), press_key=Mock(return_value=True),
+            ), patch.object(game.time,'sleep'):
+                result=game.enter_game_by_tab_prompt()
+                if should_press:
+                    self.assertEqual(result['reason'], 'promotion_dismissed')
+                    game.press_key.assert_called_once_with('space')
+                else:
+                    game.press_key.assert_not_called()
+
+    def test_unseen_event_title_uses_footer_prompt_without_claim_click(self):
+        for prompt in ('继续', '跳过', '关闭'):
+            with self.subTest(prompt=prompt), patch.multiple(game,
+                take_screenshot=Mock(return_value='other.png'),
+                _load_screenshot=Mock(return_value=Image.new('RGB', (1920,1080))),
+                _ocr_texts=Mock(side_effect=[['未见过的冬季活动','前往领取',prompt], [prompt]]),
+                activate_window=Mock(return_value=True), press_key=Mock(return_value=True), click=Mock(),
+            ), patch.object(game.time,'sleep'):
+                result = game.enter_game_by_tab_prompt()
+                self.assertEqual(result['reason'], 'intro_skipped' if prompt == '跳过' else 'promotion_dismissed')
+                game.press_key.assert_called_once_with('space')
+                game.click.assert_not_called()
+
+    def test_body_continue_or_transaction_combat_veto_never_dismisses(self):
+        cases = [(['未见活动','继续'], []), (['未见活动','继续','退出战局'], []),
+                 (['未见活动','继续','购买'], []),
+                 (['游戏','视频','Esc 返回','继续'], ['继续']),
+                 (['常驻','精选','选择','继续'], ['继续'])]
+        for texts, footer in cases:
+            with self.subTest(texts=texts), patch.multiple(game,
+                take_screenshot=Mock(return_value='other.png'),
+                _load_screenshot=Mock(return_value=Image.new('RGB', (1920,1080))),
+                _ocr_texts=Mock(side_effect=[texts, footer, []]), activate_window=Mock(), press_key=Mock(), click=Mock(),
+            ):
+                self.assertFalse(game.enter_game_by_tab_prompt()['success'])
+                game.press_key.assert_not_called()
+                game.click.assert_not_called()
+
     def test_base_pause_menu_is_closed_before_using_tab_prompt_behind_it(self):
         with patch.multiple(game,
-            take_screenshot=Mock(return_value='frame.png'), _load_screenshot=Mock(),
+            take_screenshot=Mock(return_value='frame.png'), _load_screenshot=Mock(return_value=Image.new('RGB', (1920,1080))),
             _ocr_texts=Mock(return_value=['离开特勤处','退出游戏','Tab','开始游戏']),
             activate_window=Mock(return_value=True), press_key=Mock(return_value=True),
         ), patch.object(game.time,'sleep'):
@@ -115,7 +158,7 @@ class BaseEntryTests(unittest.TestCase):
 
     def test_base_prompt_opens_menu_without_center_mouse_click(self):
         with patch.multiple(game,
-            take_screenshot=Mock(return_value='frame.png'), _load_screenshot=Mock(),
+            take_screenshot=Mock(return_value='frame.png'), _load_screenshot=Mock(return_value=Image.new('RGB', (1920,1080))),
             _ocr_texts=Mock(side_effect=[['医疗部门','研发部门','Tab','开始游戏'],['特勤处','交易行','仓库']]),
             activate_window=Mock(return_value=True), press_key=Mock(return_value=True), click=Mock(),
         ), patch.object(game.time,'sleep'):

@@ -2,6 +2,7 @@
 
 import json
 import math
+import statistics
 import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -63,25 +64,34 @@ def price_band(prices, options, now):
     low = values[math.floor((len(values) - 1) * options["buy_percentile"] / 100)]
     high = values[math.ceil((len(values) - 1) * options["sell_percentile"] / 100)]
     current = points[-1][1]
-    return {"current": current, "buyCeiling": math.floor(low), "sellFloor": math.ceil(high),
+    return {"current": current, "median": statistics.median(values), "buyCeiling": math.floor(low), "sellFloor": math.ceil(high),
             "buy": current <= low, "sell": current >= high,
             "timestamp": points[-1][0].isoformat(), "samples": len(points)}
 
 
-def fetch_curves(names, options, now):
+def fetch_curves(names, options, now, *, allow_network=True):
     cache = json.loads(CURVE_CACHE_PATH.read_text(encoding="utf-8")) if CURVE_CACHE_PATH.exists() else {"items": {}}
-    if cache.get("retryAfter") and datetime.fromisoformat(cache["retryAfter"]) > now:
+    if allow_network and cache.get("retryAfter") and datetime.fromisoformat(cache["retryAfter"]) > now:
         raise RuntimeError(f"行情服务限流，{cache['retryAfter']} 后再查询；本轮不启动游戏。")
-    opener = _open_browser_session(REFERER)
-    menu = _fetch_live_built_version(opener, REFERER, None)
-    if not menu["success"]:
-        raise RuntimeError(f"行情初始化失败：{menu}")
+    opener = None
     curves = {}
     for name in sorted(set(names)):
         cached = cache["items"].get(name)
-        if cached and (now - datetime.fromisoformat(cached["fetchedAt"])).total_seconds() < 1800:
-            curves[name] = {**price_band(cached["prices"], options, now), "objectID": cached["objectID"]}
+        quote_fresh = cached and (now - datetime.strptime(max(cached['prices']), '%Y%m%d%H%M').replace(tzinfo=CHINA)).total_seconds() <= options['max_age_minutes'] * 60
+        if quote_fresh and (now - datetime.fromisoformat(cached["fetchedAt"])).total_seconds() < 1800:
+            try:
+                curves[name] = {**price_band(cached["prices"], options, now), "objectID": cached["objectID"]}
+            except ValueError:
+                if allow_network:
+                    raise
             continue
+        if not allow_network:
+            continue
+        if opener is None:
+            opener = _open_browser_session(REFERER)
+            menu = _fetch_live_built_version(opener, REFERER, None)
+            if not menu["success"]:
+                raise RuntimeError(f"行情初始化失败：{menu}")
         if cache.get("lastQueryAt"):
             wait = 30 - (datetime.now(CHINA) - datetime.fromisoformat(cache["lastQueryAt"])).total_seconds()
             if wait > 0:

@@ -1,13 +1,52 @@
 import tempfile
+import json
+import io
 import unittest
 from datetime import datetime, timedelta
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import patch, Mock
 
 from scripts import price_trends as trends
 
 
 class TrendTests(unittest.TestCase):
+    def test_valid_curve_cache_does_not_require_new_network_session(self):
+        path = Path(self.folder.name) / 'curves.json'
+        path.write_text(json.dumps({'items': {'A': {'prices': self.prices, 'objectID': '1',
+            'fetchedAt': self.now.isoformat()}}}), encoding='utf-8')
+        with patch.object(trends, 'CURVE_CACHE_PATH', path), \
+             patch.object(trends, '_open_browser_session', side_effect=TimeoutError('offline')) as open_session:
+            result = trends.fetch_curves(['A'], trends.DEFAULTS, self.now)
+        self.assertEqual(result['A']['current'], 148)
+        open_session.assert_not_called()
+
+    def test_recent_download_cannot_hide_stale_quotes_when_refresh_fails(self):
+        path = Path(self.folder.name) / 'curves.json'
+        now = self.now + timedelta(hours=2)
+        path.write_text(json.dumps({'items': {'A': {'prices': self.prices, 'objectID': '1',
+            'fetchedAt': now.isoformat()}}}), encoding='utf-8')
+        with patch.object(trends, 'CURVE_CACHE_PATH', path), \
+             patch.object(trends, '_open_browser_session', side_effect=TimeoutError('offline')) as fetch:
+            with self.assertRaisesRegex(TimeoutError, 'offline'):
+                trends.fetch_curves(['A'], trends.DEFAULTS, now)
+        fetch.assert_called_once()
+
+    def test_recent_download_with_stale_quotes_fetches_current_prices(self):
+        path = Path(self.folder.name) / 'curves.json'
+        now = self.now + timedelta(hours=2)
+        path.write_text(json.dumps({'items': {'A': {'prices': self.prices, 'objectID': '1',
+            'fetchedAt': now.isoformat()}}}), encoding='utf-8')
+        fresh = {(now - timedelta(hours=48-i)).strftime('%Y%m%d%H%M'): 200+i for i in range(49)}
+        opener = Mock()
+        opener.open.return_value = io.StringIO(json.dumps({'code': 1, 'data': [
+            {'objectName': 'A', 'objectID': '1', 'prices': fresh}]}))
+        with patch.object(trends, 'CURVE_CACHE_PATH', path), \
+             patch.object(trends, '_open_browser_session', return_value=opener), \
+             patch.object(trends, '_fetch_live_built_version', return_value={'success': True}):
+            result = trends.fetch_curves(['A'], trends.DEFAULTS, now)
+        self.assertEqual(result['A']['current'], 248)
+        self.assertEqual(result['A']['timestamp'], now.isoformat())
+
     def setUp(self):
         self.now = datetime(2026, 9, 10, 1, tzinfo=trends.CHINA)
         self.prices = {(self.now - timedelta(hours=48-i)).strftime("%Y%m%d%H%M"): 100+i for i in range(49)}

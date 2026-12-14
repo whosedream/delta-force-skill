@@ -21,10 +21,12 @@
   "automation": {
     "interval_minutes": 30,
     "start_delay_minutes": 0,
-    "idle_minutes": 5,
+    "idle_minutes": 2,
     "defer_when_active": true,
-    "close_game_after_round": true
+    "close_game_after_round": true,
+    "round_purchase_limit": 1000000
   },
+  "price_strategy": {"enabled": true},
   "sale_test": {
     "item_name": "",
     "quantity": 1,

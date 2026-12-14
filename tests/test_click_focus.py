@@ -5,6 +5,11 @@ from scripts import click
 
 
 class ClickFocusTests(unittest.TestCase):
+    def setUp(self):
+        permit = patch('scripts.device_activity.require_permission')
+        permit.start()
+        self.addCleanup(permit.stop)
+
     def test_failed_focus_never_scrolls_another_app(self):
         with patch.object(click, 'get_window_handle', return_value=123), \
              patch.object(click, 'activate_window', return_value=False), \

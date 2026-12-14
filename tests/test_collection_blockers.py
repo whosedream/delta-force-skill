@@ -1,0 +1,228 @@
+from tests.consensus_fixtures import VERIFIED_SAFE, TEST_UID
+import copy
+import unittest
+from contextlib import ExitStack
+from unittest.mock import Mock, patch
+
+from PIL import Image
+
+import automation
+import production
+from scripts import auto_trade, round_runtime
+from scripts.games import delta_force as game
+
+
+class CollectionBlockerTests(unittest.TestCase):
+    def test_reward_must_clear_before_recording_or_moving_to_another_station(self):
+        title = {'text': '获得奖励', 'box': {'x': 958, 'y': 251}}
+        prompt = {'text': '继续', 'box': {'x': 976, 'y': 1032}}
+        reward = [title, prompt]
+        overview = {'success': True, 'cnuid': TEST_UID, 'screenshotPath': 'before.png', 'ocr': {'items': []}}
+        after = {**overview, 'screenshotPath': 'after.png', 'stationLevels': {'tech_center': 1, 'workbench': 3}}
+        stuck = {'success': False, 'screenshotPath': 'reward.png'}
+        for frames, keys, collected in [
+            ([reward, reward, after], 2, True),
+            ([reward, reward, reward], 2, False),
+            ([reward, [prompt]], 1, False),
+            ([reward, [title]], 1, False),
+            ([reward, reward + [{'text': '确认支付', 'box': {'x': 960, 'y': 800}}]], 1, False),
+            ([reward, {**after, 'cnuid': '222222222222'}], 1, False),
+            ([[]], 0, False),
+        ]:
+            with self.subTest(frames=frames), game.production_account(TEST_UID), patch.multiple(game,
+                _load_production_state=Mock(return_value={'stations': {}}),
+                _load_screenshot=Mock(return_value=Image.new('RGB', (1920, 1080))),
+                check_teqinchu_overview=Mock(side_effect=[overview] + [
+                    frame if isinstance(frame, dict) else stuck for frame in frames[1:]]),
+                check_station_complete=Mock(return_value={'stationButton': {'x': 239, 'y': 266},
+                    'complete': True, 'screenshotPath': 'before.png'}),
+                click_collect_button_if_visible=Mock(return_value={'clicked': False}),
+                check_teqinchu_idle_slot=Mock(side_effect=[stuck, {**after, 'idleSlotFound': True}]),
+                read_rapidocr_items=Mock(side_effect=[{'items': f} for f in frames if isinstance(f, list)]),
+                take_screenshot=Mock(return_value='transition.png'), press_key=Mock(return_value=True),
+                click=Mock(return_value=True), _record_collected_production=Mock(),
+            ), patch.object(game.time, 'sleep'):
+                result = game.collect_station_if_complete('tech_center', ensure_window=False)
+                self.assertEqual([c.args[0] for c in game.press_key.call_args_list], ['space'] * keys)
+                game.click.assert_called_once()
+                self.assertEqual(result['collected'], collected)
+                if collected:
+                    self.assertEqual(result.get('postRewardLevel'), 1)
+                    game._record_collected_production.assert_called_once_with('tech_center', identity_verified=False)
+                else:
+                    self.assertIsNone(result.get('postRewardLevel'))
+                    self.assertEqual(result['reason'], 'unsafe_not_in_lobby')
+                    game._record_collected_production.assert_not_called()
+
+    def test_retry_rechecks_deadline_after_manufacturing_navigation(self):
+        with patch('scripts.window.get_window_info', return_value={'hwnd': 1}), \
+             patch.object(production, 'load_config', return_value={}), patch.multiple(game,
+                check_game_safe_for_automation=Mock(return_value={'safe': True}),
+                ensure_manufacturing=Mock(return_value=VERIFIED_SAFE), _save_production_state=Mock(),
+                sync_overview_remaining_times=Mock(return_value={}),
+                collect_completed_stations=Mock(return_value={'collected': []}),
+                compute_next_action=Mock(return_value={})), \
+             patch.object(round_runtime, 'require_transaction', side_effect=round_runtime.RoundTimeout('240 seconds')):
+            with self.assertRaises(round_runtime.RoundTimeout):
+                production.run_round({'selected': []}, retry_stations=('armor_bench',))
+            game.collect_completed_stations.assert_not_called()
+
+    def test_production_entry_propagates_full_notice_without_trying_recipe(self):
+        with patch.multiple(game,
+            _station_has_active_production=Mock(return_value=(False, None)),
+            evaluate_production_item=Mock(return_value={'profitKnown': True, 'expectedProfit': 100}),
+            ensure_manufacturing=Mock(return_value=VERIFIED_SAFE),
+            check_station_state=Mock(return_value={'complete': True, 'state': 'complete_yellow'}),
+            collect_station_if_complete=Mock(return_value={'collected': False, 'reason': 'warehouse_full',
+                                                          'screenshotPath': 'notice.png'}),
+            click_station_idle_slot=Mock(), click_item_by_ocr_text=Mock(),
+        ):
+            result = game.produce_station_item('armor_bench', 'DICH 训练头盔', ensure_window=False)
+            self.assertEqual(result['reason'], 'warehouse_full')
+            game.collect_station_if_complete.assert_called_once()
+            game.click_item_by_ocr_text.assert_not_called()
+
+    def test_post_click_full_notice_stops_without_space_idle_or_recording(self):
+        overview = {'success': True, 'screenshotPath': 'before.png', 'ocr': {'items': []}}
+        with patch.multiple(game,
+            _load_production_state=Mock(return_value={'stations': {'armor_bench': {
+                'itemName': 'DICH 训练头盔', 'outputQuantity': 1}}}),
+            _load_screenshot=Mock(return_value=Image.new('RGB', (1920, 1080))),
+            check_teqinchu_overview=Mock(return_value=overview),
+            check_station_complete=Mock(return_value={'stationButton': {'x': 583, 'y': 617},
+                'complete': True, 'screenshotPath': 'before.png'}),
+            _station_due_for_collect=Mock(return_value=(True, {})),
+            _collection_card_matches=Mock(return_value=True),
+            click=Mock(return_value=True), take_screenshot=Mock(return_value='notice.png'),
+            read_rapidocr_items=Mock(return_value={'items': [{'text': '仓库空间不足'}]}),
+            check_teqinchu_idle_slot=Mock(return_value={'success': False}),
+            dismiss_possible_reward_overlay=Mock(), _record_collected_production=Mock(),
+        ), patch.object(game.time, 'sleep'):
+            result = game.collect_station_if_complete('armor_bench', ensure_window=False)
+            self.assertEqual(result.get('reason'), 'warehouse_full')
+            self.assertFalse(result['collected'])
+            self.assertEqual(result['screenshotPath'], 'notice.png')
+            game.click.assert_called_once()
+            game.check_teqinchu_idle_slot.assert_not_called()
+            game.dismiss_possible_reward_overlay.assert_not_called()
+            game._record_collected_production.assert_not_called()
+
+    def test_full_notice_is_checked_even_without_a_tracked_name(self):
+        with patch.object(game, 'take_screenshot', return_value='notice.png'), \
+             patch.object(game, '_load_screenshot', return_value=Image.new('RGB', (1920, 1080))), \
+             patch.object(game, 'read_rapidocr_items', return_value={'items': [{'text': '仓库空间不足'}]}), \
+             patch.object(game, 'click_text_by_ocr', return_value={'clicked': False}) as click_text, \
+             patch.object(game, 'click_button', return_value={'clicked': False}) as click_button:
+            self.assertEqual(game.click_collect_button_if_visible().get('reason'), 'warehouse_full')
+        click_text.assert_not_called()
+        click_button.assert_not_called()
+
+    def test_aggregate_preserves_full_reason_and_evidence(self):
+        blocked = {'station': 'armor_bench', 'collected': False,
+                   'reason': 'warehouse_full', 'screenshotPath': 'notice.png'}
+        with patch.multiple(game,
+            ensure_game_window_front=Mock(return_value={'success': True}),
+            check_game_safe_for_automation=Mock(return_value={'safe': True}),
+                ensure_manufacturing=Mock(return_value=VERIFIED_SAFE), _save_production_state=Mock(),
+            collect_station_if_complete=Mock(return_value=blocked),
+            take_screenshot=Mock(return_value='final.png'), record_collection=Mock(),
+        ), patch.object(game.time, 'sleep'):
+            result = game.collect_completed_stations(skip_stations=game.STATIONS[:-1])
+        self.assertEqual(result.get('warehouseFull'), ['armor_bench'])
+        self.assertEqual(result.get('reason'), 'warehouse_full')
+        self.assertEqual(result['steps'][-1], blocked)
+
+    def test_round_defers_production_when_collection_needs_space(self):
+        blocked = {'collected': [], 'warehouseFull': ['armor_bench'], 'reason': 'warehouse_full'}
+        with patch('scripts.window.get_window_info', return_value={'hwnd': 1}), \
+             patch.object(production, 'load_config', return_value={}), patch.multiple(game,
+                check_game_safe_for_automation=Mock(return_value={'safe': True}),
+                ensure_manufacturing=Mock(return_value=VERIFIED_SAFE), _save_production_state=Mock(),
+                sync_overview_remaining_times=Mock(return_value={}),
+                collect_completed_stations=Mock(return_value=blocked),
+                produce_station_items=Mock(return_value={'success': True}), compute_next_action=Mock(return_value={})):
+            result = production.run_round({'selected': [
+                {'station': 'armor_bench', 'itemName': 'A', 'economics': {}}]})
+            game.produce_station_items.assert_not_called()
+        self.assertEqual(result.get('warehouseFull'), ['armor_bench'])
+        self.assertEqual(result.get('reason'), 'warehouse_full')
+
+
+class WarehouseRecoveryTests(unittest.TestCase):
+    def setUp(self):
+        self.stack = ExitStack()
+        self.addCleanup(self.stack.close)
+        self.state = {'stations': {}, 'saleBatches': {
+            'batch': {'status': 'pending', 'itemName': '成品'}}}
+        self.blocked = {'cnuid': TEST_UID, 'collected': {'collected': [], 'warehouseFull': ['armor_bench']},
+                        'warehouseFull': ['armor_bench'], 'reason': 'warehouse_full', 'state': {}}
+        self.prepared = {'gameRequired': True, 'plan': {'selected': []},
+                         'curves': {'成品': {'current': 100}}}
+        self.stack.enter_context(patch.object(game, '_load_production_state', return_value=self.state))
+        self.stack.enter_context(patch.object(automation.daily_strategy, 'cached_curve', return_value={}))
+        self.run = self.stack.enter_context(patch.object(production, 'run_round',
+            side_effect=[copy.deepcopy(self.blocked), {
+                'cnuid': TEST_UID, 'collected': {'collected': ['armor_bench'], 'warehouseFull': []},
+                'warehouseFull': [], 'production': {'success': True}, 'state': {}}]))
+        self.rule = {'eligible': True, 'minimumNetUnitPrice': 1, 'grossFloor': 1}
+        self.stack.enter_context(patch.object(automation.daily_strategy, 'sale_rule', return_value=self.rule))
+        self.sale = self.stack.enter_context(patch.object(automation, 'sell_batch',
+            return_value={'status': 'listed', 'result': {'success': True}}))
+        self.back = self.stack.enter_context(patch.object(auto_trade, 'return_to_manufacturing'))
+        self.deadline = self.stack.enter_context(patch.object(round_runtime, 'require_transaction'))
+
+    def test_confirmed_sale_precedes_one_targeted_collection_retry(self):
+        order = []
+        self.run.side_effect = lambda *a, **kw: (order.append(('round', kw)),
+            copy.deepcopy(self.blocked) if len(order) == 1 else {
+                'cnuid': TEST_UID, 'collected': {'collected': ['armor_bench']}, 'warehouseFull': [], 'state': {}})[1]
+        self.sale.side_effect = lambda *a, **kw: (order.append(('sale', kw)),
+            {'status': 'listed', 'result': {'success': True}})[1]
+        result = automation.run_cycle(self.prepared)
+        self.assertEqual([o[0] for o in order], ['round', 'sale', 'round'])
+        self.assertEqual(order[-1][1]['retry_stations'], ('armor_bench',))
+        self.assertEqual(result['warehouseFull'], [])
+        self.assertEqual(len(result['sales']), 1)
+        self.deadline.assert_called()
+        self.assertIs(self.sale.call_args.kwargs['rule'], self.rule)
+
+    def test_no_eligible_sale_leaves_full_station_without_retry(self):
+        self.rule['eligible'] = False
+        result = automation.run_cycle(self.prepared)
+        self.run.assert_called_once()
+        self.sale.assert_not_called()
+        self.back.assert_not_called()
+        self.assertEqual(result['warehouseFull'], ['armor_bench'])
+
+    def test_no_prepared_history_never_enables_warehouse_recovery_sale(self):
+        with patch.object(automation.daily_strategy, 'cached_curve', return_value=None):
+            result = automation.run_cycle(self.prepared)
+        self.run.assert_called_once()
+        self.sale.assert_not_called()
+        self.assertEqual(result['warehouseFull'], ['armor_bench'])
+
+    def test_unconfirmed_sale_does_not_retry_collection(self):
+        self.sale.return_value = {'status': 'waiting_price'}
+        result = automation.run_cycle(self.prepared)
+        self.run.assert_called_once()
+        self.assertEqual(result['warehouseFull'], ['armor_bench'])
+
+    def test_ambiguous_listing_stops_before_collection_retry(self):
+        self.sale.side_effect = RuntimeError('上架结果待核对')
+        with self.assertRaisesRegex(RuntimeError, '待核对'):
+            automation.run_cycle(self.prepared)
+        self.run.assert_called_once()
+
+    def test_deadline_after_confirmed_sale_prevents_collection_retry(self):
+        self.deadline.side_effect = [None, round_runtime.RoundTimeout('240 seconds')]
+        with self.assertRaises(round_runtime.RoundTimeout):
+            automation.run_cycle(self.prepared)
+        self.run.assert_called_once()
+        self.sale.assert_called_once()
+
+    def test_retry_still_full_is_not_attempted_again(self):
+        self.run.side_effect = [copy.deepcopy(self.blocked), copy.deepcopy(self.blocked)]
+        result = automation.run_cycle(self.prepared)
+        self.assertEqual(self.run.call_count, 2)
+        self.sale.assert_called_once()
+        self.assertEqual(result['warehouseFull'], ['armor_bench'])

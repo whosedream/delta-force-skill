@@ -5,6 +5,7 @@ import json
 import math
 import time
 import traceback
+from contextlib import ExitStack
 from datetime import datetime, timedelta
 from pathlib import Path
 
@@ -13,11 +14,15 @@ import sale_test
 from scripts.config import load_config
 from scripts.desktop_runtime import operation_lock
 from scripts.device_activity import ActivityMonitor, UserActive, assert_input_allowed
+from scripts.operation_control import WorkMode
+from scripts import daily_strategy, round_runtime
+from scripts.price_trends import CHINA
 from scripts.games import delta_force as game
 
 ROOT = Path(__file__).resolve().parent
 DEFAULTS = {"interval_minutes": 30, "start_delay_minutes": 0,
-            "idle_minutes": 5, "close_game_after_round": True, "defer_when_active": True}
+            "idle_minutes": 2, "close_game_after_round": True, "defer_when_active": True,
+            "round_purchase_limit": 1000000}
 
 
 def settings():
@@ -27,10 +32,13 @@ def settings():
             raise ValueError(f"{key} 必须是整数。")
     if not 1 <= options["interval_minutes"] <= 1440 or not 0 <= options["start_delay_minutes"] <= 1440:
         raise ValueError("检查间隔应为 1–1440 分钟，首次延迟应为 0–1440 分钟。")
-    if not 1 <= options["idle_minutes"] <= 120 or type(options["close_game_after_round"]) is not bool:
-        raise ValueError("连续空闲时间应为 1–120 分钟，退出游戏开关必须为布尔值。")
+    if not 0 <= options["idle_minutes"] <= 120 or type(options["close_game_after_round"]) is not bool:
+        raise ValueError("启动前空闲等待应为 0–120 分钟（0 表示不等待），退出游戏开关必须为布尔值。")
     if type(options["defer_when_active"]) is not bool:
         raise ValueError("使用电脑时延后开关必须为布尔值。")
+    if type(options['round_purchase_limit']) is not int or options['round_purchase_limit'] <= 0:
+        raise ValueError('本轮补料额度须为正整数')
+    options['defer_when_active'] = True
     return options
 
 
@@ -45,7 +53,7 @@ def next_delay(state, interval_minutes, now, elapsed_seconds=0):
     return min(check_delay, max(60, int((min(finishes) - now).total_seconds()) + 120))
 
 
-def sell_batch(batch_id, *, preview=False):
+def sell_batch(batch_id, *, preview=False, rule=None, scan=None):
     from scripts.auto_trade import open_sale_dialog
 
     state = game._load_production_state()
@@ -54,7 +62,9 @@ def sell_batch(batch_id, *, preview=False):
         raise RuntimeError("批次不处于待售状态，禁止自动重试。")
     remaining = batch.get("remainingQuantity", batch["quantity"])
     minimum = math.ceil(batch["expectedRevenue"] / batch["quantity"])
-    quote = open_sale_dialog(batch["itemName"], remaining)
+    if rule is not None:
+        minimum = rule['minimumNetUnitPrice']
+    quote = open_sale_dialog(batch["itemName"], remaining, scan=scan) if scan is not None else open_sale_dialog(batch["itemName"], remaining)
     if type(quote.get("maxQuantity")) is not int or quote["maxQuantity"] <= 0:
         raise ValueError("未能确认库存可售数量。")
     quantity = min(remaining, quote["maxQuantity"])
@@ -64,18 +74,29 @@ def sell_batch(batch_id, *, preview=False):
         return {"batchId": batch_id, "status": "waiting_slots", "quote": quote}
     # Validate identity, quantity and readable income even if price is too low.
     checked = sale_test.validate_quote(quote, {**options, "minimum_unit_price": 1})
-    if checked["expectedIncome"] < minimum * quantity:
+    required_income = minimum * quantity
+    if rule is not None and rule.get('reason') == 'held_24h':
+        required_income = math.floor(rule['fullMaterialCost'] * quantity / batch['quantity']) + 1
+    if rule is not None and rule['grossFloor'] is not None:
+        if type(quote.get('lowestPrice')) is not int:
+            raise ValueError('无法读取当前上架单价，禁止以税后收入替代分位比较')
+        if quote['lowestPrice'] < rule['grossFloor']:
+            return {'batchId': batch_id, 'status': 'waiting_price', 'quote': quote, 'rule': rule}
+    if checked["expectedIncome"] < required_income:
         return {"batchId": batch_id, "status": "waiting_price", "quote": quote,
-                "minimumNetUnitPrice": minimum}
+                "minimumNetUnitPrice": minimum, 'minimumNetIncome': required_income}
     sale_test.validate_quote(quote, options)
     if preview:
         return {"batchId": batch_id, "status": "preview", "quote": quote}
+    round_runtime.require_transaction()
     # A crash or unknown click outcome remains blocked across process restarts.
     batch.update(status="submitting", quote=quote, attemptedAt=datetime.now().isoformat())
     game._save_production_state(state)
     result = game.sell_market_selected_item(batch["itemName"], expected_quote=quote, button_text="上架")
     batch["result"] = result
     if result["success"]:
+        if scan is not None:
+            scan.invalidate()
         batch["remainingQuantity"] = remaining - quantity
         batch["status"] = "listed" if batch["remainingQuantity"] == 0 else "pending"
     elif result.get("reason") in ("sale_quote_changed", "sale_button_not_unique", "sell_detail_read_failed",
@@ -92,43 +113,110 @@ def sell_batch(batch_id, *, preview=False):
             "remainingQuantity": batch["remainingQuantity"], "result": result}
 
 
-def run_cycle():
+def run_cycle(prepared=None, result=None):
+    if prepared is None:
+        raise RuntimeError('market_not_prepared')
     cycle_started = time.monotonic()
-    state = game._load_production_state()
-    uncertain = [key for key, batch in state.get("saleBatches", {}).items()
-                 if batch["status"] in ("submitting", "needs_review")]
-    if uncertain:
-        raise RuntimeError(f"上次上架结果待人工核对，停止自动循环：{uncertain}")
-    plan = production.build_plan(production.read_settings())
+    if prepared is not None and not prepared['gameRequired']:
+        return {'status': 'no_action', 'state': game.compute_next_action(), 'sales': []}
+    plan = prepared['plan']
     market_finished = time.monotonic()
-    print(json.dumps({"plan": plan}, ensure_ascii=False), flush=True)
-    result = production.run_round(plan)
-    sales_started = time.monotonic()
-    batches = game._load_production_state().get("saleBatches", {})
-    result["sales"] = []
-    from scripts.auto_trade import InventorySelectionError
-    for batch_id, batch in batches.items():
-        if batch["status"] == "pending":
+    print(json.dumps({'plan': {'sourceVersion': plan.get('sourceVersion'),
+        'selected': [{'station': i['station'], 'itemName': i['itemName'], 'economics': i['economics']}
+                     for i in plan['selected']]}}, ensure_ascii=False), flush=True)
+    if result is None:
+        result = {}
+    result.setdefault('collection', {})
+    result.setdefault('production', {})
+    result.setdefault('warehouseFull', [])
+    sales = result.setdefault('sales', [])
+    timings = result.setdefault('stageTimings', {})
+    phase, phase_started = 'manufacturing', time.monotonic()
+    account = ExitStack()
+    try:
+        result.update(production.run_round(plan, result=result))
+        account.enter_context(game.production_account(result.get('cnuid')))
+        result['collection'] = result.get('collected', result['collection'])
+        sales_started = time.monotonic()
+        timings['manufacturing'] = round(sales_started - phase_started, 2)
+        phase, phase_started = 'sales', sales_started
+        batches = game._load_production_state().get('saleBatches', {})
+        if any(b['status'] in ('submitting', 'needs_review') for b in batches.values()):
+            raise RuntimeError('上次上架结果待人工核对，停止自动循环')
+        from scripts.auto_trade import InventorySelectionError, InventoryScan, return_to_manufacturing
+        scan = InventoryScan()
+        attempted_sale = False
+        for batch_id, batch in batches.items():
+            if batch['status'] != 'pending':
+                continue
+            curve = daily_strategy.cached_curve(batch['itemName'], prepared, datetime.now(CHINA))
+            if curve is None:
+                sales.append({'batchId': batch_id, 'status': 'history_unavailable'})
+                continue
+            rule = daily_strategy.sale_rule(batch, curve, datetime.now(CHINA))
+            if not rule['eligible']:
+                sales.append({'batchId': batch_id, 'status': 'waiting_price', 'rule': rule})
+                continue
             while True:
                 sale_started = time.monotonic()
+                sale = {'batchId': batch_id, 'status': 'checking'}
+                sales.append(sale)
                 try:
-                    sale = sell_batch(batch_id)
+                    round_runtime.require_transaction()
+                    attempted_sale = True
+                    sale.update(sell_batch(batch_id, rule=rule, scan=scan) if rule is not None else sell_batch(batch_id))
                 except InventorySelectionError as exc:
-                    sale = {"batchId": batch_id, "status": "inventory_not_found", "reason": str(exc)}
-                sale["elapsedSeconds"] = round(time.monotonic() - sale_started, 2)
-                result["sales"].append(sale)
+                    sale.update(status='inventory_not_found', reason=str(exc))
+                except round_runtime.RoundTimeout as exc:
+                    sale.update(status='interrupted', reason=str(exc))
+                    raise
+                except (RuntimeError, ValueError) as exc:
+                    sale.update(status='failed', reason=str(exc))
+                    raise
+                finally:
+                    sale['elapsedSeconds'] = round(time.monotonic() - sale_started, 2)
                 print(json.dumps(sale, ensure_ascii=False), flush=True)
-                if sale["status"] != "partially_listed":
+                if sale['status'] != 'partially_listed':
                     break
-    if result["sales"]:
-        from scripts.auto_trade import return_to_manufacturing
-        return_to_manufacturing()
-    result["cycleTimingsSeconds"] = {"market": round(market_finished - cycle_started, 2),
-                                    "manufacturing": round(sales_started - market_finished, 2),
-                                    "salesAndReturn": round(time.monotonic() - sales_started, 2),
-                                    "total": round(time.monotonic() - cycle_started, 2)}
-    print("本轮耗时：" + json.dumps(result["cycleTimingsSeconds"], ensure_ascii=False), flush=True)
-    return result
+        if attempted_sale and not result['warehouseFull']:
+            return_to_manufacturing()
+        timings['sales'] = round(time.monotonic() - phase_started, 2)
+        if result['warehouseFull']:
+            confirmed_sale = any(s.get('status') in ('listed', 'partially_listed')
+                                 and s.get('result', {}).get('success') is True for s in sales)
+            if confirmed_sale:
+                round_runtime.require_transaction()
+                phase, phase_started = 'collectionRetry', time.monotonic()
+                # Attach these containers before entering the retry so a timeout
+                # preserves both the original notice and all completed actions.
+                retry_progress = {'collection': {}, 'production': {}, 'stageTimings': {},
+                    'blockedStations': [s for s in result.get('blockedStations', []) if s not in result['warehouseFull']]}
+                result['collectionRetry'] = retry_progress['collection']
+                if result['production']:
+                    result['productionBeforeRetry'] = result['production']
+                result['production'] = retry_progress['production']
+                timings['retry'] = retry_progress['stageTimings']
+                return_to_manufacturing()
+                retry = production.run_round(plan, retry_stations=tuple(result['warehouseFull']), result=retry_progress)
+                result['collectionRetry'] = retry.get('collected')
+                result.update({key: value for key, value in retry.items()
+                               if key not in ('collected', 'collection', 'stageTimings', 'timingsSeconds')})
+            if result['warehouseFull']:
+                result['reason'] = 'warehouse_full'
+            elif result.get('blockedStations'):
+                result['reason'] = 'collection_retry_unconfirmed'
+            else:
+                result.pop('reason', None)
+        result['cycleTimingsSeconds'] = {'market': round(market_finished - cycle_started, 2),
+                                        'manufacturing': round(sales_started - market_finished, 2),
+                                        'salesAndReturn': round(time.monotonic() - sales_started, 2),
+                                        'total': round(time.monotonic() - cycle_started, 2)}
+        print('本轮耗时：' + json.dumps(result['cycleTimingsSeconds'], ensure_ascii=False), flush=True)
+        return result
+    finally:
+        account.close()
+        timings[phase] = round(time.monotonic() - phase_started, 2)
+        timings['cycle'] = round(time.monotonic() - cycle_started, 2)
 
 
 def main():
@@ -136,37 +224,194 @@ def main():
     parser.add_argument("--run", action="store_true", help="执行制造和条件上架；默认仅打印配置及待售批次")
     parser.add_argument("--once", action="store_true")
     parser.add_argument("--stop-file", type=Path)
+    parser.add_argument('--preview-strategy', action='store_true', help='仅生成近期行情策略，不操作游戏')
+    parser.add_argument('--assume-idle', action='store_true', help='临时测试：不等待空闲，仍遵守面板许可与锁屏检查')
+    parser.add_argument('--verify-at', nargs='+', type=datetime.fromisoformat, help='本次验收的本地时间，保留接管保护')
+    pilot = parser.add_mutually_exclusive_group()
+    pilot.add_argument('--workbench-preview', action='store_true', help='单次核对工作台详情，不交易')
+    pilot.add_argument('--workbench-trial', help='单次试产，指定工作台预览记录文件名')
     args = parser.parse_args()
     options = settings()
+    if args.workbench_preview or args.workbench_trial:
+        if not args.run or len(args.verify_at or []) != 1 or args.preview_strategy:
+            parser.error('工作台预览仅适用于单次预约')
+        options['workbench_preview'] = args.workbench_preview
+        options['workbench_trial'] = args.workbench_trial
     print(json.dumps({"automation": options, "saleBatches": game._load_production_state().get("saleBatches", {})},
                      ensure_ascii=False, indent=2), flush=True)
+    if args.preview_strategy:
+        prepared = prepare_recent_market(options)
+        print(json.dumps(prepared, ensure_ascii=False, indent=2))
+        return
     if not args.run:
         return
-    if not options["defer_when_active"]:
-        print("开发调试：键鼠使用避让已关闭，桌面可操作时直接执行。", flush=True)
-    with ActivityMonitor(options["idle_minutes"] if options["defer_when_active"] else 0):
+    if args.verify_at:
+        if args.once or args.assume_idle or any(t.tzinfo is not None for t in args.verify_at):
+            parser.error('--verify-at 使用本地时间，不能与单轮模式混用')
+        options['verify_at'] = sorted(set(args.verify_at))
+    if args.assume_idle:
+        if not args.once:
+            parser.error('--assume-idle 仅允许与 --once 一起使用')
+        options['start_delay_minutes'] = 0
+        options['archive_replay'] = True
+        print("临时实机测试：视电脑持续空闲；手动停止、锁屏和交易限制仍然有效。", flush=True)
+    with ActivityMonitor(0 if args.assume_idle else options["idle_minutes"]):
         run_schedule(args, options)
+
+
+def prepare_recent_market(options):
+    state = game._load_production_state()
+    plan = production.build_multilevel_plan(production.read_settings())
+    return daily_strategy.prepare(plan, state)
+
+
+def run_daily_cycle(options):
+    from scripts.desktop_runtime import close_game
+    print('@STATUS ' + json.dumps({'phase': '准备近期行情；尚未启动游戏'}, ensure_ascii=False), flush=True)
+    preparation_started = time.monotonic()
+    preview = options.get('workbench_preview', False)
+    trial = options.get('workbench_trial')
+    if preview or trial:
+        from scripts import workbench_catalog
+        cfg = production.read_settings()
+        if cfg['source'] != 'kkrb' or cfg['station_levels']['workbench'] < 1:
+            raise ValueError('工作台或 KKRB 未启用')
+        if trial:
+            import re
+            if not re.fullmatch(r'\d{8}_\d{6}_\d{6}\.json', trial):
+                raise ValueError('请指定单次预览记录的文件名')
+            record = json.loads((ROOT / 'logs' / 'daily' / trial).read_text(encoding='utf8'))
+            if record['status'] != 'preview' or not record['gameExit']['closed']:
+                raise ValueError('工作台预览未正常结束')
+            evidence = record['workbenchPreview']
+            expected = evidence['candidate']
+            game.workbench_detail(game._load_screenshot(evidence['detail']), record['cnuid'], expected, {})
+            plan = workbench_catalog.prepare(expected)
+            plan['trialAccount'] = record['cnuid']
+        else:
+            plan = workbench_catalog.prepare()
+        prepared = {'plan': plan, 'gameRequired': True, 'unavailable': {}}
+    else:
+        prepared = prepare_recent_market(options)
+    preparation_seconds = round(time.monotonic() - preparation_started, 2)
+    if not prepared['gameRequired']:
+        return {**run_cycle(prepared), 'marketPreparationSeconds': preparation_seconds}
+    assert_input_allowed()
+    print('@STATUS ' + json.dumps({'phase': '30秒后启动游戏；可随时进入工作模式', 'countdown': 30}, ensure_ascii=False), flush=True)
+    for _ in range(120):
+        assert_input_allowed()
+        time.sleep(.25)
+    result = {'status': 'failed', 'marketPreparationSeconds': preparation_seconds, 'sales': [],
+              'strategy': {'sourceVersion': prepared['plan']['sourceVersion'],
+                           'unavailable': prepared['unavailable'], 'skipped': prepared['plan']['skipped']}}
+    with round_runtime.RoundSession(options['round_purchase_limit']) as session:
+        if options.get('archive_replay'):
+            # A resumed budget can span several distinct attempts.
+            session.replay_dir = ROOT / 'logs' / 'replay' / datetime.now().strftime('%Y%m%d_%H%M%S_%f')
+            result['replayDir'] = str(session.replay_dir.relative_to(ROOT))
+        session.start()
+        print('@STATUS ' + json.dumps({'phase': '操作游戏', 'roundId': session.data['id']}, ensure_ascii=False), flush=True)
+        close_when_finished = True
+        try:
+            if preview or trial:
+                result['workbenchTrial' if trial else 'workbenchPreview'] = {'candidate': prepared['plan']['selected'][0]}
+                production.run_round(prepared['plan'], result=result, workbench_preview=preview,
+                                     workbench_trial=bool(trial))
+                result['status'] = 'trial' if trial else 'preview'
+                return result
+            run_cycle(prepared, result)
+            failed_sales = any(s['status'] in ('inventory_not_found', 'history_unavailable') for s in result['sales'])
+            result['status'] = ('incomplete' if failed_sales or result.get('warehouseFull')
+                                or result.get('blockedStations') else 'complete')
+        except (UserActive, WorkMode):
+            close_when_finished = False
+            result['status'] = 'paused'
+            raise
+        except Exception as exc:
+            result['error'] = f'{type(exc).__name__}: {exc}'
+            if isinstance(exc, game.UnsafeNavigation):
+                close_when_finished = False
+                result['gameExit'] = {'closed': False, 'reason': 'unsafe_not_in_lobby'}
+            raise
+        finally:
+            try:
+                if close_when_finished:
+                    session.begin_close()
+                    result['gameExit'] = close_game()
+            except (UserActive, WorkMode):
+                result['status'] = 'paused'
+                raise
+            except Exception as exc:
+                result['exitError'] = f'{type(exc).__name__}: {exc}'
+                raise
+            finally:
+                result['gameOperationSeconds'] = round(session.elapsed(), 2)
+                complete = result['status'] == 'complete' and result.get('gameExit', {}).get('closed') is True and session.elapsed() <= 300
+                if not complete and result['status'] == 'complete':
+                    result['status'] = 'incomplete'
+                session.finish(complete)
+                result['round'] = session.data
+                folder = ROOT / 'logs' / 'daily'
+                folder.mkdir(parents=True, exist_ok=True)
+                (folder / (datetime.now().strftime('%Y%m%d_%H%M%S_%f') + '.json')).write_text(
+                    json.dumps(result, ensure_ascii=False, indent=2), encoding='utf-8')
+                print('@STATUS ' + json.dumps({'phase': result['status'], 'elapsedSeconds': result['gameOperationSeconds'],
+                                               'spent': session.data['spent'],
+                                               'blockedStations': result.get('blockedStations', []),
+                                               'warehouseFull': result.get('warehouseFull', [])}, ensure_ascii=False), flush=True)
+    return result
 
 
 def run_schedule(args, options):
     deadline = time.monotonic() + options["start_delay_minutes"] * 60
+    windows = iter(options['verify_at']) if options.get('verify_at') else None
+    if windows is not None:
+        options = {**options, 'archive_replay': True}
     while True:
+        if windows is not None:
+            now = datetime.now()
+            target = next((t for t in windows if t > now), None)
+            if target is None:
+                print('本次验收时段已结束。', flush=True)
+                return
+            deadline = time.monotonic() + (target - now).total_seconds()
         print("下次运行：" + (datetime.now() + timedelta(seconds=max(0, deadline-time.monotonic()))).isoformat(timespec="seconds"), flush=True)
+        notify_protection = windows is not None
         while time.monotonic() < deadline:
             if args.stop_file and args.stop_file.exists():
                 print("定时任务已停止。", flush=True)
                 return
-            time.sleep(min(1, max(0, deadline - time.monotonic())))
+            from scripts.device_activity import require_permission
+            try:
+                require_permission()
+            except WorkMode as exc:
+                if windows is not None:
+                    print('@STATUS ' + json.dumps({'phase': 'paused'}), flush=True)
+                print(str(exc) + ' 已取消下一次自动运行。', flush=True)
+                return
+            remaining = max(0, deadline - time.monotonic())
+            if notify_protection and 0 < remaining <= 30:
+                print('@STATUS ' + json.dumps({
+                    'phase': f'接管保护已开启，{target:%H:%M:%S} 检查行情。操作其他应用将停止验收',
+                    'countdown': math.ceil(remaining)}, ensure_ascii=False), flush=True)
+                notify_protection = False
+            time.sleep(min(1, remaining))
         if args.stop_file and args.stop_file.exists():
             return
+        if windows is not None and datetime.now() >= target + timedelta(minutes=5):
+            print(f'已错过验收时间 {target}，跳过本次操作。', flush=True)
+            continue
         started = time.monotonic()
         try:
             assert_input_allowed()
-            close_when_finished = options["close_game_after_round"]
+            daily = load_config().get('price_strategy', {}).get('enabled', False)
+            if (options.get('workbench_preview') or options.get('workbench_trial')) and not daily:
+                raise RuntimeError('工作台预览要求启用每日策略')
+            close_when_finished = options["close_game_after_round"] and not daily
             game_exit = None
             try:
-                result = run_cycle()
-            except UserActive:
+                result = run_daily_cycle(options) if daily else run_cycle(prepare_recent_market(options))
+            except (UserActive, WorkMode, game.UnsafeNavigation):
                 close_when_finished = False
                 raise
             finally:
@@ -177,16 +422,25 @@ def run_schedule(args, options):
                           "本轮已结束，游戏已正常退出；未售产物留待下次检查。", flush=True)
             if game_exit is not None:
                 result["gameExit"] = game_exit
+        except WorkMode as exc:
+            print(str(exc) + ' 调度已停止，需从面板手动恢复。', flush=True)
+            return
         except UserActive as exc:
-            print(str(exc) + " 已暂停后续输入；空闲后重新核对页面和批次。", flush=True)
+            print(str(exc) + " 已暂停后续输入；工作模式必须手动恢复。", flush=True)
+            if args.once or windows is not None:
+                return
             deadline = time.monotonic() + 60
             continue
         except Exception as exc:
-            print(f"本轮失败：{exc}；定时任务仍在运行，1 分钟后重新检查。", flush=True)
+            if windows is not None:
+                print(f"验收失败：{exc}；停止本次调度。", flush=True)
+                raise
+            retry_seconds = 1800 if load_config().get('price_strategy', {}).get('enabled', False) else 60
+            print(f"本轮失败：{exc}；{retry_seconds} 秒后重新检查。", flush=True)
             traceback.print_exc()
             if args.once:
                 raise
-            deadline = time.monotonic() + 60
+            deadline = time.monotonic() + retry_seconds
             continue
         logs = ROOT / "logs" / "automation"
         logs.mkdir(parents=True, exist_ok=True)
@@ -194,6 +448,8 @@ def run_schedule(args, options):
             json.dumps(result, ensure_ascii=False, indent=2), encoding="utf-8")
         if args.once:
             return
+        if windows is not None:
+            continue
         deadline = time.monotonic() + next_delay(result["state"], options["interval_minutes"], datetime.now(),
                                                 time.monotonic() - started)
 

@@ -5,6 +5,11 @@ from scripts import window
 
 
 class GameWindowTests(unittest.TestCase):
+    def setUp(self):
+        permit = patch('scripts.device_activity.require_permission')
+        permit.start()
+        self.addCleanup(permit.stop)
+
     def test_focusing_visible_game_does_not_change_window_mode(self):
         with patch.object(window, "get_window_handle", return_value=20), \
              patch.multiple(window.win32gui,

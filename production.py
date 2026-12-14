@@ -5,6 +5,7 @@ import json
 import math
 import os
 import time
+from contextlib import ExitStack
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from urllib import parse, request
@@ -191,6 +192,7 @@ def build_kkrb_plan(settings):
             candidates.append({
                 "station": station, "itemName": item["itemName"], "objectID": item["itemID"],
                 "materials": item["totalMaterialLists"], "marketUnitPrice": item["singlePrice"],
+                "priceCurve": item["priceCurve"],
                 "requiredLevel": int(forge["requiredLevel"]), "profit": profit,
                 "hourProfit": float(forge["hourlyProfit"]), "timestamp": timestamp,
                 "economics": {
@@ -206,57 +208,183 @@ def build_kkrb_plan(settings):
             "selected": selected, "skipped": skipped}
 
 
-def run_round(plan):
+def build_multilevel_plan(settings):
+    levels = settings['station_levels']
+    plans = {str(level): build_plan({**settings, 'station_levels': {
+        station: min(configured, level) for station, configured in levels.items()}})
+        for level in range(1, max(levels.values()) + 1)}
+    # Levels above a configured cap still select only that cap's prepared recipes.
+    for level in range(max(levels.values()) + 1, 4):
+        plans[str(level)] = plans[str(max(levels.values()))]
+    return {**plans[str(max(levels.values()))], 'plansByLevel': plans}
+
+
+def run_round(plan, *, retry_stations=None, result=None, workbench_preview=False, workbench_trial=False):
+    from scripts import round_runtime
     from scripts.games import delta_force as game
     from scripts.window import get_window_info
 
+    capture_progress = result is not None
+    result = result if result is not None else {}
+    collection = result.setdefault('collection', {})
+    blocked = result.setdefault('blockedStations', [])
+    result['collected'] = collection
+    result['warehouseFull'] = collection.setdefault('warehouseFull', [])
+    timings = result.setdefault('stageTimings', {})
+    result['timingsSeconds'] = timings
     started = time.monotonic()
-    if not get_window_info(game.WINDOW_TITLE):
-        from scripts.desktop_runtime import ensure_game, settings
-        if not settings()["auto_start"]:
-            raise RuntimeError("未找到三角洲行动窗口。请启动游戏，或在界面启用自动启动。")
-        ensure_game()
-    if "desktop" in load_config():
-        from scripts.desktop_runtime import check_game_size
-        check_game_size()
-    safe = game.check_game_safe_for_automation()
-    if not safe["safe"]:
-        evidence = ROOT / "logs" / "market_production" / (datetime.now().strftime("%Y%m%d_%H%M%S") + "_navigation_failure.json")
-        evidence.parent.mkdir(parents=True, exist_ok=True)
-        evidence.write_text(json.dumps(safe, ensure_ascii=False, indent=2), encoding="utf-8")
-        raise RuntimeError(f"当前画面不可生产：{safe['reason']}；识别记录：{evidence}")
-    print("已确认制造页面，开始检查并领取已完成产物。", flush=True)
-    ready_at = time.monotonic()
-    before = game.sync_overview_remaining_times()
-    busy = tuple(item["station"] for item in before.get("updatedStations", []) if item["remainingSeconds"] > 0)
-    if busy:
-        print("总览已确认仍在生产，跳过逐台收取与续产检查：" + ", ".join(busy), flush=True)
-    collected = game.collect_completed_stations(skip_stations=busy)
-    if collected.get("success") is False:
-        raise RuntimeError(f"收取失败：{collected['reason']}")
-    result = {"collected": collected}
-    collected_at = time.monotonic()
-    print("本轮已领取：" + ", ".join(collected.get("collected", [])), flush=True)
-    available = [item for item in plan["selected"] if item["station"] not in busy]
-    if available:
-        candidates = {item["station"]: [item, *item.get("alternatives", [])] for item in available}
-        result["production"] = game.produce_station_items(
-            {station: [item["itemName"] for item in items] for station, items in candidates.items()},
-            profit_guard=True,
-            economic_overrides={item["itemName"]: item["economics"] for items in candidates.values() for item in items},
-        )
-        if not result["production"]["success"]:
-            raise RuntimeError(json.dumps(result["production"], ensure_ascii=False))
-    print("开始核对制造倒计时。", flush=True)
-    produced_at = time.monotonic()
-    result["synced"] = game.sync_overview_remaining_times()
-    result["state"] = game.compute_next_action()
-    result["timingsSeconds"] = {"startupAndNavigation": round(ready_at - started, 2),
-                               "collection": round(collected_at - ready_at, 2),
-                               "production": round(produced_at - collected_at, 2),
-                               "finalSync": round(time.monotonic() - produced_at, 2)}
-    print("制造阶段耗时：" + json.dumps(result["timingsSeconds"], ensure_ascii=False), flush=True)
-    return result
+    phase, phase_started = 'startupAndNavigation', started
+    account = ExitStack()
+    try:
+        window_open = get_window_info(game.WINDOW_TITLE)
+        if not window_open:
+            from scripts.desktop_runtime import ensure_game, settings
+            if not settings()['auto_start']:
+                raise RuntimeError('未找到三角洲行动窗口。请启动游戏，或在界面启用自动启动。')
+            result['startup'] = ensure_game()
+        launched_at = time.monotonic()
+        timings['gameStartup'] = round(launched_at - started, 2)
+        if 'desktop' in load_config():
+            from scripts.desktop_runtime import check_game_size
+            window = check_game_size()
+            if round_runtime.current is not None:
+                round_runtime.current.observe_game(window['hwnd'])
+        safe = game.ensure_manufacturing()
+        if window_open and safe.get('reason') == 'pre_lobby_startup':
+            from scripts.desktop_runtime import ensure_game
+            result['startup'] = ensure_game()
+            timings['gameStartup'] = round(time.monotonic() - launched_at, 2)
+            safe = game.ensure_manufacturing()
+        if not safe['safe']:
+            evidence = ROOT / 'logs' / 'market_production' / (datetime.now().strftime('%Y%m%d_%H%M%S') + '_navigation_failure.json')
+            evidence.parent.mkdir(parents=True, exist_ok=True)
+            evidence.write_text(json.dumps(safe, ensure_ascii=False, indent=2), encoding='utf-8')
+            raise game.UnsafeNavigation(f"当前画面不可生产：{safe['reason']}；识别记录：{evidence}")
+        overview = safe.get('overview', {})
+        cnuid = overview.get('cnuid')
+        if not overview.get('success') or not cnuid:
+            raise RuntimeError('cnuid_not_verified')
+        if workbench_trial and plan['trialAccount'] != cnuid:
+            raise game.UnsafeNavigation('工作台试产账号与预览不符')
+        account.enter_context(game.production_account(cnuid))
+        if round_runtime.current is not None:
+            round_runtime.current.bind_account(cnuid)
+        result['cnuid'] = cnuid
+        state = game._load_production_state()
+        if any(b['status'] in ('submitting', 'needs_review') for b in state['saleBatches'].values()):
+            raise RuntimeError('上次上架结果待人工核对，停止自动循环')
+        overview = game.clear_preparation_guide(overview, result)
+        levels = dict(overview.get('stationLevels', {}))
+        result['stationLevels'] = levels
+        if workbench_preview or workbench_trial:
+            if workbench_trial and 'workbench' in state['stations']:
+                raise RuntimeError('工作台存在生产记录，禁止重复试产')
+            evidence = result.setdefault('workbenchTrial' if workbench_trial else 'workbenchPreview', {})
+            game.preview_workbench(overview, plan['selected'][0], evidence, trial=workbench_trial)
+            return result
+        game._save_production_state(state)
+        print('已确认制造页面，开始检查并领取已完成产物。', flush=True)
+        ready_at = time.monotonic()
+        timings.update(startupAndNavigation=round(ready_at - started, 2),
+                       manufacturingNavigation=round(ready_at - launched_at, 2))
+        phase, phase_started = 'collection', ready_at
+        before = game.sync_overview_remaining_times(overview=overview)
+        busy = tuple(item['station'] for item in before.get('updatedStations', []) if item['remainingSeconds'] > 0)
+        if busy:
+            print('总览已确认仍在生产，跳过逐台收取与续产检查：' + ', '.join(busy), flush=True)
+        idle = tuple(before.get('idleStations', []))
+        excluded = tuple(station for station in game.STATIONS
+                         if station in blocked or (retry_stations is not None and station not in retry_stations))
+        if retry_stations is not None:
+            from scripts.round_runtime import require_transaction
+            require_transaction()
+        collected = game.collect_completed_stations(skip_stations=busy + idle + excluded,
+            **({'result': collection} if capture_progress else {}),
+            **({'retry': True} if retry_stations is not None else {}))
+        result.update(collected=collected, collection=collected, warehouseFull=collected.get('warehouseFull', []))
+        if retry_stations is not None:
+            freed = set(collected.get('collected', [])) | set(idle)
+            freed.update(step['station'] for step in collected.get('steps', [])
+                         if step.get('idleVerified') or step.get('reason') == 'due_without_yellow_cleared_idle')
+            blocked.extend(station for station in retry_stations
+                           if station not in freed and station not in blocked)
+        if blocked:
+            result['reason'] = 'collection_retry_unconfirmed'
+        if collected.get('success') is False:
+            if collected['reason'] == 'unsafe_not_in_lobby':
+                raise game.UnsafeNavigation(f"收取失败：unsafe_not_in_lobby，截图：{collected['screenshotPath']}")
+            raise RuntimeError(f"收取失败：{collected['reason']}")
+        collected_at = time.monotonic()
+        print('本轮已领取：' + ', '.join(collected.get('collected', [])), flush=True)
+        for station in result['warehouseFull']:
+            if station not in blocked:
+                blocked.append(station)
+        if result['warehouseFull']:
+            result['reason'] = 'warehouse_full'
+        timings['collection'] = round(collected_at - phase_started, 2)
+        phase, phase_started = 'production', collected_at
+        available = []
+        station_skips = result.setdefault('stationSkips', {})
+        # A tutorial can obscure a station until its reward has been dismissed.
+        for step in collected.get('steps', []):
+            if step.get('postRewardLevel') is not None and levels.get(step['station']) is None:
+                levels[step['station']] = step['postRewardLevel']
+        for station in dict.fromkeys(item['station'] for item in plan['selected']):
+            if station in busy or station in blocked or (retry_stations is not None and station not in retry_stations):
+                continue
+            level = levels.get(station)
+            if type(level) is not int or level not in (1, 2, 3):
+                station_skips[station] = 'station_level_not_verified'
+                blocked.append(station)
+                continue
+            level_plan = plan.get('plansByLevel', {}).get(str(level), plan)
+            for first in level_plan['selected']:
+                if first['station'] != station:
+                    continue
+                unlocked = [item for item in [first, *first.get('alternatives', [])]
+                            if item.get('requiredLevel', 1) <= level]
+                if unlocked:
+                    available.append({**unlocked[0], 'alternatives': unlocked[1:]})
+        if available:
+            if retry_stations is not None:
+                require_transaction()
+            candidates = {item['station']: [item, *item.get('alternatives', [])] for item in available}
+            if capture_progress:
+                result.setdefault('production', {})['warehouseFull'] = result['warehouseFull']
+            result['production'] = game.produce_station_items(
+                {station: [item['itemName'] for item in items] for station, items in candidates.items()},
+                profit_guard=True,
+                economic_overrides={item['itemName']: {**item['economics'],
+                    **({'materials': item['materials'], 'conservativeRevenue': item['conservativeRevenue'],
+                        'costBasis': {'method': 'owned_market_value_plus_actual_purchase', 'materials': item['materials'],
+                                      'quotedAt': item['timestamp'], 'sourceVersion': plan['sourceVersion']}}
+                       if 'conservativeRevenue' in item else {})} for items in candidates.values() for item in items},
+                **({'result': result.setdefault('production', {})} if capture_progress else {}),
+            )
+            if result['production'].get('reason') == 'unsafe_not_in_lobby':
+                raise game.UnsafeNavigation(f"制造后未能确认总览：unsafe_not_in_lobby，截图：{result['production']['screenshotPath']}")
+            if result['production'].get('warehouseFull'):
+                result.update(warehouseFull=result['production']['warehouseFull'], reason='warehouse_full',
+                              state=game.compute_next_action())
+                return result
+            if not result['production']['success']:
+                skipped = result['production'].get('skippedReasons', {})
+                if not result['production'].get('finalOverviewReady') or set(skipped.values()) != {'recipe_not_found'}:
+                    raise RuntimeError(json.dumps(result['production'], ensure_ascii=False))
+                station_skips.update(skipped)
+                blocked.extend(skipped)
+                print('配方列表已到底，未找到完整名称，本轮未完成：' + ', '.join(skipped), flush=True)
+        print('开始核对制造倒计时。', flush=True)
+        produced_at = time.monotonic()
+        timings['production'] = round(produced_at - phase_started, 2)
+        phase, phase_started = 'finalSync', produced_at
+        result['synced'] = game.sync_overview_remaining_times() if available or collected.get('collected') else before
+        result['state'] = game.compute_next_action()
+        return result
+    finally:
+        account.close()
+        timings[phase] = round(time.monotonic() - phase_started, 2)
+        print('制造阶段耗时：' + json.dumps(timings, ensure_ascii=False), flush=True)
 
 
 def main():
@@ -270,7 +398,7 @@ def main():
     while True:
         if args.stop_file and args.stop_file.exists():
             return
-        plan = build_plan(settings)
+        plan = build_multilevel_plan(settings) if args.run else build_plan(settings)
         print(json.dumps(plan, ensure_ascii=False, indent=2), flush=True)
         logs = ROOT / "logs" / "market_production"
         logs.mkdir(parents=True, exist_ok=True)

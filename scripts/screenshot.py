@@ -359,9 +359,13 @@ def take_screenshot(window_title: str = "三角洲行动") -> Tuple[Optional[Ima
 
 
 def save_screenshot(image: Image.Image, subfolder: str = "misc") -> str:
-    """Save screenshot to screenshots folder with timestamp."""
-    maybe_cleanup_old_screenshots()
-    target_dir = SCREENSHOTS_DIR / _safe_name(subfolder)
+    """Keep test-round game frames outside the rotating screenshot directory."""
+    from scripts.round_runtime import current
+    if current is not None and current.replay_dir is not None and subfolder == "三角洲行动":
+        target_dir = current.replay_dir
+    else:
+        maybe_cleanup_old_screenshots()
+        target_dir = SCREENSHOTS_DIR / _safe_name(subfolder)
     target_dir.mkdir(parents=True, exist_ok=True)
     path = target_dir / f"screenshot_{_timestamp()}.png"
     image.save(path)
@@ -380,7 +384,9 @@ def take_screenshot(window_title: str = "三角洲行动") -> str:
     The older implementation returned an in-memory image tuple. The CLI and game
     flows expect a saved path, so this final definition keeps that public API.
     """
+    from scripts.round_runtime import require_time
     for attempt in range(9):
+        require_time()
         image = capture_window_by_title(window_title)
         if image is None:
             image = capture_delta_force_window()

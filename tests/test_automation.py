@@ -1,3 +1,4 @@
+from tests.consensus_fixtures import TEST_UID, VERIFIED_SAFE
 import json
 import tempfile
 import unittest
@@ -19,6 +20,7 @@ class BatchTrackingTests(unittest.TestCase):
         self.patch = patch.object(game, "PRODUCTION_STATE_PATH", self.path)
         self.patch.start()
         self.addCleanup(self.patch.stop)
+        self.enterContext(game.production_account(TEST_UID))
         self.report = {"station": "workbench", "itemName": ".45 ACP Super",
                        "startedAt": "2026-09-08T10:00:00", "outputQuantity": 120,
                        "expectedRevenue": 123456.7, "estimatedCost": 100000}
@@ -54,14 +56,107 @@ class BatchTrackingTests(unittest.TestCase):
     def test_restart_blocks_ambiguous_submission_before_game_or_network(self):
         game._save_production_state({"stations": {}, "saleBatches": {"batch": {"status": "submitting"}}})
         with patch.object(automation.production, "build_plan") as plan, \
-             patch.object(automation.production, "run_round") as run:
+             patch.object(game, 'ensure_manufacturing', return_value=VERIFIED_SAFE), \
+             patch('scripts.window.get_window_info', return_value={'hwnd': 1}), \
+             patch.object(automation.production, 'load_config', return_value={}), \
+             patch.object(game, 'collect_completed_stations') as collect:
             with self.assertRaisesRegex(RuntimeError, "人工核对"):
-                automation.run_cycle()
+                automation.production.run_round({'selected': []})
         plan.assert_not_called()
-        run.assert_not_called()
+        collect.assert_not_called()
 
 
 class ScheduleTests(unittest.TestCase):
+    def test_reservation_notifies_before_wait_and_reports_takeover_before_market(self):
+        import io
+        from contextlib import redirect_stdout
+        from types import SimpleNamespace
+        stream = io.StringIO()
+        target = datetime.now() + timedelta(seconds=22)
+        with redirect_stdout(stream), patch('scripts.device_activity.require_permission',
+                side_effect=[None, automation.WorkMode('外部接管')]), \
+             patch.object(automation.time, 'sleep') as sleep, \
+             patch.object(automation, 'run_daily_cycle') as cycle:
+            automation.run_schedule(SimpleNamespace(stop_file=None, once=False),
+                                    {**automation.DEFAULTS, 'verify_at': [target]})
+        statuses = [json.loads(line.removeprefix('@STATUS ')) for line in stream.getvalue().splitlines()
+                    if line.startswith('@STATUS ')]
+        self.assertEqual(len(statuses), 2)
+        self.assertIn(target.strftime('%H:%M:%S'), statuses[0]['phase'])
+        self.assertIn('接管', statuses[0]['phase'])
+        self.assertTrue(0 < statuses[0]['countdown'] <= 30)
+        self.assertEqual(statuses[1]['phase'], 'paused')
+        sleep.assert_called_once()
+        cycle.assert_not_called()
+
+    def test_acceptance_waits_for_each_window_and_ends_without_recurring(self):
+        from types import SimpleNamespace
+        now = datetime(2026, 12, 13, 12, 35)
+        windows = [now - timedelta(seconds=30), now + timedelta(seconds=2), now + timedelta(seconds=7)]
+        calls = []
+        with tempfile.TemporaryDirectory() as folder, patch.object(automation, 'ROOT', Path(folder)), \
+             patch.object(automation, 'datetime', wraps=datetime) as dt, \
+             patch.object(automation.time, 'monotonic', return_value=0) as clock, \
+             patch.object(automation.time, 'sleep') as sleep, \
+             patch.object(automation, 'load_config', return_value={'price_strategy': {'enabled': True}}), \
+             patch.object(automation, 'assert_input_allowed'), patch.object(automation, 'run_daily_cycle') as cycle:
+            dt.now.side_effect = lambda: now + timedelta(seconds=clock.return_value)
+            def advance(seconds):
+                clock.return_value += seconds
+                self.assertLessEqual(clock.return_value, 7)
+            sleep.side_effect = advance
+            def check(options):
+                calls.append((clock.return_value, options.get('archive_replay')))
+                return {'state': {'producing': []}}
+            cycle.side_effect = check
+            automation.run_schedule(SimpleNamespace(stop_file=None, once=False),
+                                    {**automation.DEFAULTS, 'verify_at': windows})
+        self.assertEqual(calls, [(2, True), (7, True)])
+
+    def test_acceptance_stops_on_work_mode_before_first_window(self):
+        from types import SimpleNamespace
+        with patch('scripts.device_activity.require_permission', side_effect=automation.WorkMode('暂停')), \
+             patch.object(automation, 'assert_input_allowed', side_effect=automation.WorkMode('暂停')) as action, \
+             patch.object(automation, 'run_daily_cycle') as cycle:
+            automation.run_schedule(SimpleNamespace(stop_file=None, once=False), {
+                **automation.DEFAULTS, 'verify_at': [datetime.now() + timedelta(hours=2)]})
+        action.assert_not_called()
+        cycle.assert_not_called()
+
+    def test_work_mode_cancels_scheduled_wait_before_the_next_tick(self):
+        from unittest.mock import Mock
+        from scripts import device_activity
+        stop=Mock()
+        stop.exists.side_effect=[False,True]
+        args=type('Args',(),{'stop_file':stop,'once':False})()
+        with patch.object(automation.time,'monotonic',return_value=100), \
+             patch.object(automation.time,'sleep') as sleep, \
+             patch.object(device_activity,'require_permission',side_effect=automation.WorkMode('工作模式')), \
+             patch.object(automation,'run_cycle') as cycle:
+            automation.run_schedule(args,{**automation.DEFAULTS,'start_delay_minutes':10})
+        sleep.assert_not_called()
+        cycle.assert_not_called()
+
+    def test_zero_idle_wait_is_allowed_without_disabling_device_protection(self):
+        with patch.object(automation, 'load_config', return_value={'automation': {'idle_minutes': 0}}):
+            options = automation.settings()
+        self.assertEqual(options['idle_minutes'], 0)
+        self.assertTrue(options['defer_when_active'])
+
+    def test_negative_idle_wait_is_rejected(self):
+        with patch.object(automation, 'load_config', return_value={'automation': {'idle_minutes': -1}}):
+            with self.assertRaises(ValueError):
+                automation.settings()
+
+    def setUp(self):
+        permit = patch('scripts.device_activity.require_permission')
+        permit.start()
+        self.addCleanup(permit.stop)
+        config = patch.object(automation, 'load_config', return_value={})
+        config.start()
+        self.addCleanup(config.stop)
+        self.enterContext(patch.object(automation, 'prepare_recent_market', return_value={}))
+
     def test_cycle_failure_does_not_stop_recurring_schedule(self):
         with tempfile.TemporaryDirectory() as folder:
             stop = Path(folder) / "stop"
@@ -97,28 +192,63 @@ class ScheduleTests(unittest.TestCase):
 
 
 class ScheduledSaleTests(unittest.TestCase):
+    def test_aged_batch_profit_is_checked_on_total_not_rounded_unit_price(self):
+        state = game._load_production_state()
+        state['saleBatches']['batch'].update(quantity=10, fullMaterialCost=605)
+        game._save_production_state(state)
+        self.quote.update(currentQuantity=10, maxQuantity=10, expectedIncome=606)
+        rule = {'minimumNetUnitPrice': 1, 'grossFloor': None, 'reason': 'held_24h', 'fullMaterialCost': 605}
+        with patch.object(game, 'sell_market_selected_item', return_value={'success': True}):
+            self.assertEqual(automation.sell_batch('batch', rule=rule)['status'], 'listed')
+        state['saleBatches']['batch']['status'] = 'pending'
+        game._save_production_state(state)
+        self.quote['expectedIncome'] = 605
+        with patch.object(game, 'sell_market_selected_item') as sell:
+            self.assertEqual(automation.sell_batch('batch', rule=rule)['status'], 'waiting_price')
+            sell.assert_not_called()
+
+    def test_recent_rule_checks_gross_floor_separately(self):
+        self.quote['lowestPrice'] = 99
+        with patch.object(game, 'sell_market_selected_item') as sell:
+            result = automation.sell_batch('batch', rule={'minimumNetUnitPrice': 1, 'grossFloor': 100})
+            self.assertEqual(result['status'], 'waiting_price')
+            sell.assert_not_called()
+
+    def test_aged_batch_can_sell_below_original_estimate(self):
+        self.quote['expectedIncome'] = 40000
+        with patch.object(game, 'sell_market_selected_item', return_value={'success': True}):
+            result = automation.sell_batch('batch', rule={'minimumNetUnitPrice': 39000, 'grossFloor': None})
+        self.assertEqual(result['status'], 'listed')
+
+    def test_no_op_prepared_round_never_starts_game(self):
+        with patch.object(automation.production, 'run_round') as run:
+            result = automation.run_cycle(prepared={'gameRequired': False, 'plan': {'selected': []}})
+        run.assert_not_called()
+        self.assertEqual(result['status'], 'no_action')
+
     def test_cycle_continues_across_stacks_but_stops_at_price_or_batch_limit(self):
         for outcomes in (["partially_listed", "partially_listed", "listed"],
                          ["partially_listed", "waiting_price"]):
-            with patch.object(automation.production, "build_plan", return_value={}), \
+            with patch.object(automation.production, "build_plan", return_value={'selected': []}), \
                  patch.object(automation.production, "read_settings", return_value={}), \
-                 patch.object(automation.production, "run_round", return_value={}), \
+                 patch.object(automation.production, "run_round", return_value={"cnuid": TEST_UID}), \
                  patch.object(automation, "sell_batch", side_effect=[{"status": s} for s in outcomes]) as sell, \
                  patch.object(auto_trade, "return_to_manufacturing"):
-                result = automation.run_cycle()
+                result = automation.run_cycle(self.prepared)
             self.assertEqual(sell.call_count, len(outcomes))
             self.assertEqual([s["status"] for s in result["sales"]], outcomes)
 
     def test_missing_inventory_batch_does_not_block_later_batches(self):
         game._save_production_state({"stations": {}, "saleBatches": {
-            "missing": {"status": "pending"}, "later": {"status": "pending"}}})
-        with patch.object(automation.production, "build_plan", return_value={}), \
+            "missing": {"status": "pending", "itemName": "missing", "quantity": 1, "expectedRevenue": 100},
+            "later": {"status": "pending", "itemName": "later", "quantity": 1, "expectedRevenue": 100}}})
+        with patch.object(automation.production, "build_plan", return_value={'selected': []}), \
              patch.object(automation.production, "read_settings", return_value={}), \
-             patch.object(automation.production, "run_round", return_value={}), \
+             patch.object(automation.production, "run_round", return_value={"cnuid": TEST_UID}), \
              patch.object(automation, "sell_batch", side_effect=[
                  auto_trade.InventorySelectionError("not found"), {"status": "waiting_price"}]) as sell, \
              patch.object(auto_trade, "return_to_manufacturing"):
-            result = automation.run_cycle()
+            result = automation.run_cycle(self.prepared)
         self.assertEqual(sell.call_count, 2)
         self.assertEqual([sale["status"] for sale in result["sales"]],
                          ["inventory_not_found", "waiting_price"])
@@ -130,8 +260,12 @@ class ScheduledSaleTests(unittest.TestCase):
         self.patch = patch.object(game, "PRODUCTION_STATE_PATH", self.path)
         self.patch.start()
         self.addCleanup(self.patch.stop)
+        self.enterContext(game.production_account(TEST_UID))
         game._save_production_state({"stations": {}, "saleBatches": {"batch": {
             "itemName": "M2肌肉注射剂", "quantity": 1, "expectedRevenue": 41847, "status": "pending"}}})
+        self.prepared = {'gameRequired': True, 'plan': {'selected': []}, 'curves': {}}
+        self.enterContext(patch.object(automation.daily_strategy, 'cached_curve', return_value={'sell': True, 'current': 1000000, 'sellFloor': 1}))
+        self.enterContext(patch.object(game, 'compute_next_action', return_value={}))
         self.quote = {"itemTitle": "M2肌肉注射剂", "currentQuantity": 1, "maxQuantity": 6,
                       "expectedIncome": 41847, "usedSlots": 1, "maxSlots": 13, "screenshotPath": "test.png"}
         self.open_patch = patch.object(auto_trade, "open_sale_dialog", return_value=self.quote)
@@ -220,6 +354,29 @@ class ScheduledSaleTests(unittest.TestCase):
 
 
 class CollectionAndNavigationTests(unittest.TestCase):
+    def test_listing_income_loading_rechecks_whole_quote_without_clicking_again(self):
+        image = Image.new('RGB', (1920, 1080))
+        name = '高级头盔维修组合'
+        items = [{'text': name, 'box': {'x': 30, 'y': 100, 'width': 35}}]
+        overview = [{'text': '请选择要上架的道具'}, {'text': '上架数量2/15'}]
+        blank = {'itemTitle': name, 'currentQuantity': 1, 'maxQuantity': 2,
+                 'expectedIncome': None, 'lowestPrice': 404630, 'screenshotPath': 'loading.png'}
+        ready = {**blank, 'expectedIncome': 351259, 'lowestPrice': 404631, 'screenshotPath': 'ready.png'}
+        for last, calls in ((ready, 2), (blank, 3)):
+            with self.subTest(ready=last is ready), \
+                 patch.object(auto_trade, 'open_sale_overview', return_value=(image, overview, 'overview.png')), \
+                 patch.object(auto_trade, 'inventory_scroll_position', return_value=(0, 10)), \
+                 patch.object(game, 'take_screenshot', return_value='frame.png'), \
+                 patch.object(game, '_load_screenshot', return_value=image), \
+                 patch.object(game, 'read_rapidocr_items', return_value={'items': items}), \
+                 patch.object(game, 'scroll', return_value=True), \
+                 patch.object(game, '_click_client_point', return_value=True) as click, \
+                 patch.object(game, 'read_market_sale_detail_state', side_effect=[blank, last, last]) as read, \
+                 patch.object(auto_trade.time, 'sleep'):
+                self.assertEqual(auto_trade.open_sale_dialog(name, 1), last)
+                self.assertEqual(read.call_count, calls)
+                self.assertEqual(click.call_count, 1)
+
     def test_small_fmj_label_is_enlarged_before_matching_and_checks_full_name(self):
         image = Image.new('RGB', (1920, 1080))
         calibre = {'text': '45', 'box': {'x': 19, 'y': 502, 'width': 18,
@@ -307,8 +464,10 @@ class CollectionAndNavigationTests(unittest.TestCase):
 
     def test_market_navigation_retries_until_sale_tab_is_visible(self):
         image = Image.new("RGB", (1920, 1080))
-        trading = [{"text": "交易行", "box": {"x": 700, "y": 50}}]
-        sale = [{"text": "出售", "box": {"x": 300, "y": 110}}]
+        trading = [{'text': text, 'box': {'x': x, 'y': 50}}
+                   for text, x in (('交易行', 700), ('特勤处', 850))]
+        sale = [{'text': text, 'box': {'x': x, 'y': 110}}
+                for text, x in (('出售', 300), ('购买', 400))]
         with patch.object(auto_trade, "read_screen", side_effect=[
                 (image, trading, "1.png"), (image, trading, "2.png"),
                 (image, sale, "3.png")]), \
@@ -371,7 +530,7 @@ class CollectionAndNavigationTests(unittest.TestCase):
         overview = [{"text": "请选择要上架的道具"}, {"text": "上架数量2/15"}]
         missing = {"itemTitle": None, "currentQuantity": None, "maxQuantity": None}
         quote = {"itemTitle": "QJB201轻机枪", "currentQuantity": 1, "maxQuantity": 1,
-                 "singleItem": True, "screenshotPath": "detail.png"}
+                 "singleItem": True, "expectedIncome": 100000, "screenshotPath": "detail.png"}
         with patch.object(auto_trade, "open_sale_overview", return_value=(image, overview, "overview.png")), \
              patch.object(auto_trade, "inventory_scroll_position", return_value=(0, 10)), \
              patch.object(game, "take_screenshot", return_value="frame.png"), \
@@ -386,16 +545,20 @@ class CollectionAndNavigationTests(unittest.TestCase):
         self.assertEqual(click.call_args_list[-1].args[0], (2380, 1040))
 
     def test_another_idle_station_does_not_confirm_target_collection(self):
-        with patch.object(game, "_load_production_state", return_value={"stations": {
+        with patch.object(game, 'check_teqinchu_overview', return_value={'success': False}), \
+             patch.object(game, 'take_screenshot', return_value='notice.png'), \
+             patch.object(game, '_load_screenshot', return_value=Image.new('RGB', (1920, 1080))), \
+             patch.object(game, 'read_rapidocr_items', return_value={'items': []}), \
+             patch.object(game, "_load_production_state", return_value={"stations": {
             "workbench": {"itemName": "ammo", "outputQuantity": 120}}}), \
              patch.object(game, "click_collect_button_if_visible", return_value={"clicked": True, "identityVerified": True}), \
              patch.object(game, "dismiss_possible_reward_overlay"), \
-             patch.object(game, "check_teqinchu_idle_slot", return_value={"success": True}), \
-             patch.object(game, "_detect_visual_idle_stations", return_value=["tech_center"]), \
+             patch.object(game, "check_teqinchu_idle_slot", side_effect=lambda station_name: {'success': station_name == 'tech_center'}) as idle, \
              patch.object(game, "_record_collected_production") as record, \
              patch.object(game.time, "sleep"):
             self.assertFalse(game.collect_station_if_complete("workbench", ensure_window=False)["collected"])
             record.assert_not_called()
+            idle.assert_called_once_with(station_name='workbench')
 
     def test_inventory_backdrop_animation_does_not_change_scroll_position(self):
         positions = []

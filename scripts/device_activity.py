@@ -9,6 +9,9 @@ import win32api
 import win32con
 import win32service
 import win32ts
+import pywintypes
+
+from scripts.operation_control import require_permission
 
 INPUT_TAG = 0x44465341
 _monitor = None
@@ -56,12 +59,19 @@ def session_available():
 
 
 def assert_input_allowed():
+    require_permission()
+    from scripts.round_runtime import require_time
+    require_time()
     if _monitor is not None:
         _monitor.require_idle()
 
 
 class ActivityMonitor:
-    def __init__(self, idle_minutes):
+    session_is_available = staticmethod(session_available)
+
+    def __init__(self, idle_minutes, *, on_external_input=None, is_own_input=None):
+        self.on_external_input = on_external_input
+        self.is_own_input = is_own_input
         self.idle_seconds = idle_minutes * 60
         info = LASTINPUTINFO(ctypes.sizeof(LASTINPUTINFO), 0)
         if not user32.GetLastInputInfo(ctypes.byref(info)):
@@ -73,10 +83,24 @@ class ActivityMonitor:
         self.was_unavailable = False
         self.thread = threading.Thread(target=self._listen, daemon=True)
 
-    def observe(self, extra):
+    def observe(self, extra, *, own_control=False):
         # Other software/remote-control input also counts as device use.
         if extra != INPUT_TAG:
             self.last_activity = time.monotonic()
+            if not own_control and self.on_external_input is not None:
+                self.on_external_input()
+
+    def observe_event(self, extra, point):
+        if extra == INPUT_TAG:
+            return
+        try:
+            own = bool(self.is_own_input and self.is_own_input(point))
+        except (OSError, pywintypes.error) as exc:
+            self.error = exc
+            if self.on_external_input is not None:
+                self.on_external_input()
+            return  # The UI and require_idle surface the recorded listener error.
+        self.observe(extra, own_control=own)
 
     def require_idle(self):
         if self.error is not None:
@@ -97,12 +121,13 @@ class ActivityMonitor:
             @HOOKPROC
             def keyboard(code, message, pointer):
                 if code >= 0:
-                    self.observe(ctypes.cast(pointer, ctypes.POINTER(KEY_EVENT)).contents.extra)
+                    self.observe_event(ctypes.cast(pointer, ctypes.POINTER(KEY_EVENT)).contents.extra, None)
                 return user32.CallNextHookEx(None, code, message, pointer)
             @HOOKPROC
             def mouse(code, message, pointer):
                 if code >= 0:
-                    self.observe(ctypes.cast(pointer, ctypes.POINTER(MOUSE_EVENT)).contents.extra)
+                    event = ctypes.cast(pointer, ctypes.POINTER(MOUSE_EVENT)).contents
+                    self.observe_event(event.extra, (event.point.x, event.point.y))
                 return user32.CallNextHookEx(None, code, message, pointer)
             for kind, callback in ((13, keyboard), (14, mouse)):
                 handle = user32.SetWindowsHookExW(kind, callback, win32api.GetModuleHandle(None), 0)

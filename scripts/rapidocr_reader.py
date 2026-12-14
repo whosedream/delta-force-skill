@@ -117,6 +117,8 @@ def _box_to_rect(box) -> Dict:
 
 
 def read_rapidocr_items(screenshot: Image.Image) -> Dict:
+    from scripts.round_runtime import count
+    count('ocrCalls')
     image = screenshot.convert("RGB")
     engine = _get_engine()
     # Game UI text is upright; the orientation classifier can flip numeric
@@ -168,6 +170,16 @@ def read_rapidocr_value(screenshot: Image.Image, game_id: str, reader_name: str)
     texts = [item["text"] for item in ocr.get("items", []) if item.get("text")]
     joined = " ".join(texts).strip() or None
     value = parse_duration_text(joined) if kind == "time" else _parse_number_text(joined)
+    if reader_name == 'tax_after_price':
+        labels = [item for item in ocr['items'] if '税后' in item['text']]
+        numbers = []
+        if len(labels) == 1:
+            label = labels[0]['box']
+            numbers = [item for item in ocr['items']
+                       if item['box']['x'] > label['x']
+                       and abs(item['box']['y'] - label['y']) <= label['height'] / 2
+                       and re.fullmatch(r'(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?[kK]?', item['text'].strip())]
+        value = _parse_number_text(numbers[0]['text']) if len(numbers) == 1 else None
     if reader_name == "fill_confirm_cost" and (
         len(texts) != 1 or not re.fullmatch(r"(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?[kK]?", joined or "")
         or min((item["score"] for item in ocr["items"]), default=0) < 0.80

@@ -10,6 +10,12 @@ from scripts import device_activity as activity, desktop_runtime as desktop, cli
 
 
 class ActivityTests(unittest.TestCase):
+    def setUp(self):
+        config = patch.object(automation, 'load_config', return_value={})
+        config.start()
+        self.addCleanup(config.stop)
+        self.enterContext(patch.object(automation, 'prepare_recent_market', return_value={}))
+
     def test_development_mode_allows_recent_input_but_requires_available_desktop(self):
         monitor = activity.ActivityMonitor(0)
         monitor.observe(0)
@@ -117,23 +123,23 @@ class ActivityTests(unittest.TestCase):
 
 class ExitTests(unittest.TestCase):
     def setUp(self):
+        permit = patch("scripts.device_activity.require_permission")
+        permit.start()
+        self.addCleanup(permit.stop)
         resize = patch.object(desktop, 'check_game_size')
         self.resize = resize.start()
         self.addCleanup(resize.stop)
 
     def test_unverified_game_is_not_closed(self):
         with patch('scripts.window.get_window_handle', return_value=123), \
-             patch('scripts.games.delta_force.check_game_safe_for_automation', return_value={'safe': False}), \
-             patch('scripts.auto_trade.return_to_manufacturing', side_effect=RuntimeError('未确认制造页面')), \
+             patch('scripts.games.delta_force.ensure_manufacturing', return_value={'safe': False, 'reason': 'unsafe_not_in_lobby'}), \
              patch('win32gui.PostMessage') as post:
-            with self.assertRaisesRegex(RuntimeError, '未确认'):
-                desktop.close_game()
+            self.assertEqual(desktop.close_game(), {'closed': False, 'reason': 'unsafe_not_in_lobby'})
         post.assert_not_called()
 
     def test_failed_sale_dialog_is_closed_after_verified_navigation(self):
         with patch('scripts.window.get_window_handle', return_value=123), \
-             patch('scripts.games.delta_force.check_game_safe_for_automation', return_value={'safe': False}), \
-             patch('scripts.auto_trade.return_to_manufacturing') as recover, \
+             patch('scripts.games.delta_force.ensure_manufacturing', return_value={'safe': True}) as recover, \
              patch('win32process.GetWindowThreadProcessId', return_value=(1, 7)), \
              patch('psutil.Process'), patch('win32gui.PostMessage') as post:
             self.assertTrue(desktop.close_game()['closed'])
@@ -147,7 +153,7 @@ class ExitTests(unittest.TestCase):
             if timeout:
                 process.wait.side_effect = psutil.TimeoutExpired(30)
             with patch('scripts.window.get_window_handle', return_value=123), \
-                 patch('scripts.games.delta_force.check_game_safe_for_automation', return_value={'safe': True}), \
+                 patch('scripts.games.delta_force.ensure_manufacturing', return_value={'safe': True}), \
                  patch('win32process.GetWindowThreadProcessId', return_value=(1, 7)), \
                  patch('psutil.Process', return_value=process), \
                  patch('win32gui.PostMessage') as post:

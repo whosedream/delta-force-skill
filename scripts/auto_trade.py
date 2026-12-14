@@ -35,17 +35,17 @@ def click_unique(text, items, *, top_only=False, image=None):
 def open_market():
     for attempt in range(5):
         image, items, _ = read_screen(top_only=True)
-        if any(item["text"].strip().lstrip("①") == "出售" for item in items):
+        tabs = {i['text'].strip().lstrip('①') for i in items if i['box']['y'] < image.height * .20}
+        if len(tabs & {'购买', '出售', '交易记录'}) >= 2:
             return image, items, _
-        if any(item["text"].strip() == "交易行" and item["box"]["y"] < image.height * 0.1 for item in items):
+        if game.classify_navigation_screen(image, items) == 'lobby' and '交易行' in tabs:
             click_unique("交易行", items, top_only=True, image=image)
             # The manufacturing overview can ignore the first navigation click
             # while it is still settling. Confirm the market tabs before moving on.
             time.sleep(0.8)
             continue
-        if attempt < 4:
-            game.press_key("esc")
-            time.sleep(0.6)
+        if not game.ensure_manufacturing()['safe']:
+            raise game.UnsafeNavigation('unsafe_not_in_lobby')
     raise RuntimeError("未找到大厅顶部交易行入口，停止自动导航。")
 
 
@@ -106,27 +106,78 @@ def inventory_scroll_position(image):
     return int(thumb[0]) // 3, int(thumb[-1]) // 3
 
 
-def open_sale_dialog(item_name, quantity):
+class InventoryScan:
+    """One round's inventory pages; invalidated as soon as a listing changes stock."""
+    def __init__(self):
+        self.pages = {}
+        self.complete = False
+        self.position = 0
+        self.signature = None
+
+    def remember(self, page, signature, items):
+        self.pages[page] = {'signature': signature, 'items': items}
+        self.position, self.signature = page, signature
+
+    def locate(self, name):
+        normalize = game._normalize_sale_item_text
+        target = normalize(name)
+        for page, data in self.pages.items():
+            for item in data['items']:
+                caption = normalize(item['text'].rstrip('.…'))
+                if (len(caption) >= 3 and target.startswith(caption)) or (
+                        name.startswith('.45 ACP ') and item['text'].strip() in ('.45', '45')):
+                    return page
+        return None
+
+    def invalidate(self):
+        self.pages.clear()
+        self.complete = False
+        self.signature = None
+
+
+def open_sale_dialog(item_name, quantity, *, scan=None):
     image, items, overview_path = open_sale_overview()
     if not any("请选择要上架的道具" in item["text"] for item in items):
         raise RuntimeError("未确认出售页库存区域。")
     slot_text = next((item["text"] for item in items if "上架数量" in item["text"]), "")
     occupied, capacity = game._extract_quantity_pair(slot_text)
     scroll_point = (int(image.width * 0.93), int(image.height * 0.65))
-    # Newly collected production is appended at the bottom of the main inventory.
-    if not game.scroll(*scroll_point, game.WINDOW_TITLE, wheel_delta=-12000):
-        raise RuntimeError("无法滚动出售库存。")
-    time.sleep(0.6)
+    first_page = 0
+    current_page = 0
+    if scan is not None and scan.signature == inventory_scroll_position(image):
+        current_page = scan.position
+    else:
+        # New round or a changed inventory: establish the bottom once.
+        if not game.scroll(*scroll_point, game.WINDOW_TITLE, wheel_delta=-12000):
+            raise RuntimeError("无法滚动出售库存。")
+        time.sleep(0.6)
+    if scan is not None and scan.pages:
+        known = scan.locate(item_name)
+        if known is None and scan.complete:
+            raise InventorySelectionError(f'本轮完整扫描中未找到 {item_name}')
+        first_page = known if known is not None else max(scan.pages)
+        for _ in range(abs(first_page - current_page)):
+            if not game.scroll(*scroll_point, game.WINDOW_TITLE, wheel_delta=720 if first_page > current_page else -720):
+                raise RuntimeError('无法定位本轮已识别库存页')
+            time.sleep(.15)
     seen = set()
     normalized = game._normalize_sale_item_text
     target = normalized(item_name)
-    for page in range(30):
+    for page in range(first_page, 30):
+        from scripts.round_runtime import count
+        count('inventoryPages')
         for attempt in range(3):
             path = game.take_screenshot(game.WINDOW_TITLE)
             image = game._load_screenshot(path)
             left, top = int(image.width * 0.643), int(image.height * 0.15)
             inventory = image.crop((left, top, int(image.width * 0.947), int(image.height * 0.917)))
-            items = game.read_rapidocr_items(inventory)["items"]
+            cached = scan.pages.get(page) if scan is not None else None
+            if cached is not None and cached['signature'] == inventory_scroll_position(image):
+                items = list(cached['items'])
+            else:
+                if cached is not None:
+                    scan.invalidate()
+                items = game.read_rapidocr_items(inventory)["items"]
             if items:
                 break
             if attempt == 2:
@@ -134,6 +185,8 @@ def open_sale_dialog(item_name, quantity):
             time.sleep(0.6)
         signature = inventory_scroll_position(image)
         if signature in seen:
+            if scan is not None:
+                scan.complete = True
             break
         seen.add(signature)
         # Adjacent inventory titles can be merged into one OCR line. Split only
@@ -158,6 +211,8 @@ def open_sale_dialog(item_name, quantity):
                     part["box"]["y"] = part["box"]["y"] / 3 - 10 + y0
                     split_items.append(part)
         items.extend(split_items)
+        if scan is not None:
+            scan.remember(page, signature, list(items))
         print(f"查找待售物品 {item_name}：库存第 {page + 1} 页", flush=True)
         for item in items:
             caption = normalized(item["text"].rstrip(".…"))
@@ -183,6 +238,13 @@ def open_sale_dialog(item_name, quantity):
                 time.sleep(0.8)
                 quote = game.read_market_sale_detail_state()
             if normalized(quote.get("itemTitle") or "") == target:
+                for _ in range(2):
+                    if type(quote.get('expectedIncome')) is int and quote['expectedIncome'] > 0:
+                        break
+                    time.sleep(0.5)
+                    quote = game.read_market_sale_detail_state()
+                    if normalized(quote.get('itemTitle') or '') != target:
+                        raise RuntimeError('等待报价加载时物品名称发生变化，停止上架。')
                 if quote.get("singleItem"):
                     if type(occupied) is not int or type(capacity) is not int or not 0 <= occupied <= capacity:
                         raise RuntimeError("无法从出售总览核对单件武器的可用售位。")
@@ -204,17 +266,10 @@ def open_sale_dialog(item_name, quantity):
 
 
 def return_to_manufacturing():
-    for attempt in range(4):
-        image, items, _ = read_screen(top_only=True)
-        if any(item["text"].strip() == "特勤处" and item["box"]["y"] < image.height * 0.1 for item in items):
-            click_unique("特勤处", items, top_only=True, image=image)
-            if game.check_game_safe_for_automation()["safe"]:
-                return
-            raise RuntimeError("返回特勤处后无法确认制造页面。")
-        if attempt < 3:
-            game.press_key("esc")
-            time.sleep(0.6)
-    raise RuntimeError("未找到大厅顶部特勤处入口。")
+    safe = game.ensure_manufacturing()
+    if not safe['safe']:
+        raise game.UnsafeNavigation('unsafe_not_in_lobby')
+    return safe
 
 
 if __name__ == "__main__":

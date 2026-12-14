@@ -3,15 +3,20 @@ import os
 import re
 import subprocess
 import time
+from contextlib import contextmanager
+from contextvars import ContextVar
+from copy import deepcopy
 from pathlib import Path
 from datetime import datetime, timedelta
 from difflib import SequenceMatcher
+from types import SimpleNamespace
 from typing import Dict, List, Optional, Tuple, Union
 
 import cv2
 import numpy as np
 from PIL import Image
 
+from scripts import round_runtime
 from scripts.analytics_db import record_collection, record_production, record_purchase, record_redemption
 from scripts.click import click, scroll
 from scripts.config import get_api_key, get_gui_agent_config
@@ -94,6 +99,8 @@ WAREHOUSE_CATEGORY_CLICK_YS = [
 FORCED_OFFLINE_GREEN_BUTTON_HSV_MIN = np.array([65, 60, 40], dtype=np.uint8)
 FORCED_OFFLINE_GREEN_BUTTON_HSV_MAX = np.array([95, 255, 255], dtype=np.uint8)
 _production_items_cache: Optional[Dict] = None
+_active_cnuid = ContextVar('production_cnuid', default=None)
+_CNUID_PATTERN = re.compile(r'CN\s*UID\s*[:：]\s*(\d{10,})')
 
 
 def _result(action: str, **kwargs) -> Dict:
@@ -106,11 +113,13 @@ def _load_screenshot(path: str) -> Image.Image:
     return Image.open(ROOT_DIR / path).convert("RGB")
 
 
-def _ocr_texts(image: Image.Image) -> List[str]:
+def _ocr_texts(image: Image.Image, *, items_out=None) -> List[str]:
     try:
         ocr = read_rapidocr_items(image)
     except Exception:
         return []
+    if items_out is not None:
+        items_out.extend(ocr.get('items', []))
     return [str(item.get("text") or "") for item in ocr.get("items", [])]
 
 
@@ -130,19 +139,127 @@ def _focus_game_window() -> Dict:
     return {"activated": bool(activated), "clickedCenter": bool(clicked), "windowInfo": info}
 
 
-def enter_game_by_tab_prompt() -> Dict:
+POPUP_COMBAT_MARKERS = ('退出战局', '放弃行动', '继续游戏', '撤离倒计时', '战局结算')
+POPUP_SYSTEM_MARKERS = ('购买', '上架', '确认支付', '价格变化', '使用售位', '在售最低价', '缺料补齐',
+                        '补齐材料', '交易记录', '离开特勤处', '退出游戏', '扫码登录', '二维码登录',
+                        '请输入密码', '安全功能提示', '与三角洲行动网络断开')
+
+
+def _popup_space_reason(text):
+    label = re.sub(r'\s+', '', text)
+    label = re.sub(r'^(?:空格|SPACE)', '', label, flags=re.IGNORECASE)
+    if label in ('继续', '关闭', '点击继续', '按空格继续', '按任意键继续'):
+        return 'promotion_dismissed'
+    if label == '跳过':
+        return 'intro_skipped'
+    return None
+
+
+def _popup_safety_veto(image, items):
+    texts = [re.sub(r'\s+', '', i['text']) for i in items]
+    joined = ''.join(texts)
+    if any(marker in joined for marker in POPUP_COMBAT_MARKERS + POPUP_SYSTEM_MARKERS):
+        return 'system_or_combat'
+    positioned = [i for i in items if i.get('box') and 'x' in i['box'] and 'y' in i['box']]
+    top = {re.sub(r'\s+', '', i['text']) for i in positioned if i['box']['y'] < image.height * .12}
+    # Text-only providers cannot prove layout; conservatively veto strong page markers.
+    if not positioned:
+        top = set(texts)
+    if '特勤处' in top and len(top & {'开始游戏', '仓库', '特战干员', '部门', '交易行', '特勤处', '改枪台'}) >= 2:
+        return 'lobby'
+    if positioned:
+        anchors = [_station_by_ocr_label(image, station, ocr={'items': positioned}) for station in STATIONS]
+        if sum(bool(a and a['x'] < image.width * .65) for a in anchors) >= 2:
+            return 'manufacturing'
+    mode_top = {re.sub(r'\s+', '', i['text']) for i in positioned if i['box']['y'] < image.height * .14}
+    if not positioned:
+        mode_top = top
+    if ('烽火地带' in joined and '前往游玩' in joined) or (
+            len(mode_top & {'常驻', '精选', '战役'}) >= 2 and ('选择' in texts or '烽火地带' in joined)):
+        return 'mode_select'
+    settings_top = {re.sub(r'\s+', '', i['text']) for i in positioned if i['box']['y'] < image.height * .14}
+    bottom = ''.join(i['text'] for i in positioned if i['box']['y'] > image.height * .88)
+    if not positioned:
+        settings_top, bottom = top, joined
+    if '游戏' in settings_top and settings_top & {'键盘&鼠标', '视频', '控制器', '音频', '界面'} \
+            and re.search('esc', bottom, re.IGNORECASE) and '返回' in bottom:
+        return 'settings'
+    if 'tab' in joined.casefold() and '开始游戏' in joined:
+        return 'base_prompt'
+    return None
+
+
+def _detect_structural_popup_dismiss(image, items):
+    if _popup_safety_veto(image, items):
+        return None
+    positioned = [i for i in items if i.get('box') and 'x' in i['box'] and 'y' in i['box']]
+    for item in positioned:
+        box = item['box']
+        reason = _popup_space_reason(item['text'])
+        if reason and image.width * .38 <= box['x'] <= image.width * .62 and box['y'] >= image.height * .88:
+            return {'action': 'space', 'reason': reason, 'text': item['text']}
+    joined = ''.join(re.sub(r'\s+', '', i['text']) for i in items)
+    if any(marker in joined for marker in ('地图', '撤离点', '标记', '距离', '任务追踪', '装备价值',
+                                            '胸挂', '安全箱', '背包', '口袋', '负重', '仓库')):
+        # Raid/stash footers must not fall through to a click when OCR misses Esc.
+        return None
+    left_footer = ''.join(i['text'] for i in positioned if i['box']['x'] < image.width * .28
+                          and i['box']['y'] > image.height * .88)
+    if re.search('esc', left_footer, re.IGNORECASE) and any(t in left_footer for t in ('关闭', '跳过')):
+        return {'action': 'esc', 'reason': 'popup_escaped'}
+    neutral = {'关闭', '跳过', '我知道了', '暂不', '暂不前往', '暂不参与', '以后再说', '关闭弹窗'}
+    blacklist = ('购买', '上架', '支付', '兑换', '前往', '参与', '领取', '获取', '充值', '抽奖', '开始', '退出', '放弃', '确定', '确认')
+    buttons = [i for i in positioned if re.sub(r'\s+', '', i['text']).strip('✕×X[]') in neutral
+               and not any(t in re.sub(r'\s+', '', i['text']) for t in blacklist)]
+    if len(buttons) == 1:
+        return {'action': 'click', 'reason': 'popup_closed', 'box': buttons[0]['box'], 'text': buttons[0]['text']}
+    return None
+
+
+def inspect_mode_select(items, image_size):
+    """Inspect positioned mode-selection evidence without sending input."""
+    width, height = image_size
+    if _popup_safety_veto(SimpleNamespace(width=width, height=height), items) != 'mode_select':
+        return None
+    modes = {'烽火地带', '全面战场', '黑潮爆破', '红鼠窝竞技场', '黑鹰坠落'}
+    heroes = {re.sub(r'\s+', '', item['text']) for item in items
+              if .12 * height <= item['box']['y'] <= .42 * height and item['box']['x'] < .55 * width}
+    heroes &= modes
+    play_item = next((item for item in items if re.sub(r'\s+', '', item['text']).rstrip('>›»') == '前往游玩'
+                      and item['box']['y'] >= .78 * height), None)
+    cards = [item for item in items if re.sub(r'\s+', '', item['text']) == '烽火地带'
+             and item['box']['y'] >= .78 * height]
+    fenghuo_selected = (play_item is not None and not heroes - {'烽火地带'}
+                        and ('烽火地带' in heroes or play_item['box']['x'] < .28 * width))
+    if fenghuo_selected:
+        return {'state': 'ready_to_play', 'click': (int(play_item['box']['x']), int(play_item['box']['y']))}
+    if cards:
+        card = min(cards, key=lambda item: item['box']['x'])
+        return {'state': 'switch_card', 'click': (int(card['box']['x']),
+                max(int(.80 * height), int(card['box']['y'] - .04 * height)))}
+    return {'state': 'transitioning'}
+
+
+def enter_game_by_tab_prompt(*, popup_guard=None) -> Dict:
     before_path = take_screenshot(WINDOW_TITLE)
     before_image = _load_screenshot(before_path)
-    texts = _ocr_texts(before_image)
+    items = []
+    texts = _ocr_texts(before_image, items_out=items)
+    frame_evidence = {'ocrItems': items, 'imageSize': list(before_image.size)}
     has_tab = any("tab" in text.lower() for text in texts)
     has_start_game = any("开始游戏" in text for text in texts)
+    joined = ''.join(re.sub(r'\s+', '', text) for text in texts)
+    if any(marker in joined for marker in POPUP_COMBAT_MARKERS + POPUP_SYSTEM_MARKERS
+           if marker not in ('离开特勤处', '退出游戏')):
+        return _result('enter_game_by_tab_prompt', success=False, reason='popup_safety_veto',
+                       ocrTexts=texts, screenshotPath=before_path, **frame_evidence)
     if "离开特勤处" in texts and "退出游戏" in texts:
         if not activate_window(WINDOW_TITLE):
-            return _result("enter_game_by_tab_prompt", success=False, reason="game_activation_failed")
+            return _result("enter_game_by_tab_prompt", success=False, reason="game_activation_failed", **frame_evidence)
         pressed = press_key("esc")
         time.sleep(0.8)
         return _result("enter_game_by_tab_prompt", success=False, reason="base_pause_dismissed",
-                       pressed=pressed, screenshotPath=before_path, ocrTexts=texts)
+                       pressed=pressed, screenshotPath=before_path, ocrTexts=texts, **frame_evidence)
     if _texts_have_lobby_markers(texts):
         return _result(
             "enter_game_by_tab_prompt",
@@ -153,25 +270,36 @@ def enter_game_by_tab_prompt() -> Dict:
             hasTab=has_tab,
             hasStartGame=has_start_game,
         )
-    promotion = any(text.strip() in ("前往获取", "前往参与") for text in texts)
-    intro = any(text.strip() == "执勤报道" for text in texts) or any("GLOBAL THREAT INITIATIVE" in text for text in texts) or (
-        any("特别行动" in text or "特別行动" in text for text in texts)
-        and any("开始行动" in text for text in texts)
-    )
-    if promotion or intro:
+    evidence = items or [{'text': text} for text in texts]
+    veto = _popup_safety_veto(before_image, evidence)
+    popup = _detect_structural_popup_dismiss(before_image, evidence) if not veto else None
+    if not veto and popup is None and (len(texts) >= 2 or any(_popup_space_reason(text) for text in texts)):
         prompt = before_image.crop((int(before_image.width * .43), int(before_image.height * .93),
                                     int(before_image.width * .58), before_image.height))
         prompt_texts = _ocr_texts(prompt.resize((prompt.width * 3, prompt.height * 3)))
-        expected_prompt = "继续" if promotion else "跳过"
-        if any(text.strip() == expected_prompt for text in prompt_texts):
-            if not activate_window(WINDOW_TITLE):
-                return _result("enter_game_by_tab_prompt", success=False, reason="game_activation_failed")
-            pressed = press_key("space")
-            time.sleep(1.0)
-            print(f"已发送登录页面“{expected_prompt}”按键，继续核对游戏菜单。", flush=True)
-            return _result("enter_game_by_tab_prompt", success=False,
-                           reason="promotion_dismissed" if promotion else "intro_skipped",
-                           pressed=pressed, screenshotPath=before_path, ocrTexts=texts)
+        for text in prompt_texts:
+            reason = _popup_space_reason(text)
+            if reason:
+                popup = {'action': 'space', 'reason': reason, 'text': text}
+                break
+    if popup:
+        if popup_guard is not None:
+            popup_guard(before_image, texts)
+        if not activate_window(WINDOW_TITLE):
+            return _result('enter_game_by_tab_prompt', success=False, reason='game_activation_failed', **frame_evidence)
+        if popup['action'] == 'click':
+            box = popup['box']
+            sent = click(int(box['x']), int(box['y']), WINDOW_TITLE, background=False)
+        else:
+            sent = press_key(popup['action'])
+        time.sleep(.8)
+        return _result('enter_game_by_tab_prompt', success=False, reason=popup['reason'],
+                       dismissed=bool(sent), popupAction=popup['action'], screenshotPath=before_path, ocrTexts=texts,
+                       **frame_evidence,
+                       **({'clicked': sent} if popup['action'] == 'click' else {'pressed': sent}))
+    if veto and veto != 'base_prompt':
+        return _result('enter_game_by_tab_prompt', success=False, reason='popup_safety_veto',
+                       ocrTexts=texts, screenshotPath=before_path, veto=veto, **frame_evidence)
     if not (has_start_game and has_tab):
         width, height = before_image.size
         prompt = before_image.crop((int(width * .43), int(height * .87),
@@ -188,11 +316,13 @@ def enter_game_by_tab_prompt() -> Dict:
             ocrTexts=texts,
             hasTab=has_tab,
             hasStartGame=has_start_game,
+            **frame_evidence,
         )
 
     focus = {"activated": bool(activate_window(WINDOW_TITLE))}
     if not focus["activated"]:
-        return _result("enter_game_by_tab_prompt", success=False, reason="game_activation_failed", focus=focus)
+        return _result("enter_game_by_tab_prompt", success=False, reason="game_activation_failed", focus=focus,
+                       **frame_evidence)
     pressed = press_key("tab")
     time.sleep(1.0)
     after_path = take_screenshot(WINDOW_TITLE)
@@ -216,6 +346,7 @@ def enter_game_by_tab_prompt() -> Dict:
         reachedLobby=reached_lobby,
         lobbyMarkers=["特勤处", "交易行", "仓库"],
         promptStillVisible=prompt_still_visible,
+        **frame_evidence,
     )
 
 
@@ -271,18 +402,73 @@ def _load_production_items() -> Dict:
     return _production_items_cache
 
 
-def _load_production_state() -> Dict:
-    if not PRODUCTION_STATE_PATH.exists():
-        return {"stations": {}}
-    with PRODUCTION_STATE_PATH.open("r", encoding="utf-8") as handle:
-        state = json.load(handle)
+def _record_cnuids(value):
+    if isinstance(value, str):
+        return set(_CNUID_PATTERN.findall(value))
+    if isinstance(value, dict):
+        return _record_cnuids(list(value.keys()) + list(value.values()))
+    if isinstance(value, list):
+        return set().union(*(_record_cnuids(v) for v in value))
+    return set()
+
+
+def migrate_production_state(payload: Dict) -> Dict:
+    """Copy legacy records by their own evidence; never infer ownership from lastCnuid."""
+    state = deepcopy(payload)
     if not isinstance(state, dict):
         raise ValueError("生产状态文件格式错误，请检查 logs/production_state.json。")
-    state.setdefault("stations", {})
+    accounts = state.setdefault('accounts', {})
+    state.setdefault('lastCnuid', None)
+    unassigned = state.setdefault('legacyUnassigned', {'stations': {}, 'saleBatches': {}})
+    for kind in ('stations', 'saleBatches'):
+        unassigned.setdefault(kind, {})
+        for key, record in state.pop(kind, {}).items():
+            evidence = _record_cnuids(record)
+            if kind == 'stations' and isinstance(record, dict) and record.get('cnuid') is not None:
+                explicit = str(record['cnuid'])
+                if re.fullmatch(r'\d{10,}', explicit):
+                    evidence.add(explicit)
+                else:
+                    evidence.add('invalid_cnuid')
+            if len(evidence) == 1 and 'invalid_cnuid' not in evidence:
+                ledger = accounts.setdefault(next(iter(evidence)), {'stations': {}, 'saleBatches': {}})
+            else:
+                ledger = unassigned
+            target = ledger.setdefault(kind, {})
+            if key in target and target[key] != record:
+                raise ValueError(f'生产状态迁移记录冲突，禁止覆盖：{kind}/{key}')
+            target[key] = record
+    return state
+
+
+@contextmanager
+def production_account(cnuid):
+    if not isinstance(cnuid, str) or not re.fullmatch(r'\d{10,}', cnuid):
+        raise RuntimeError('cnuid_not_verified')
+    token = _active_cnuid.set(cnuid)
+    try:
+        yield
+    finally:
+        _active_cnuid.reset(token)
+
+
+def _load_production_state() -> Dict:
+    payload = json.loads(PRODUCTION_STATE_PATH.read_text(encoding='utf-8')) if PRODUCTION_STATE_PATH.exists() else {}
+    state = migrate_production_state(payload)
+    cnuid = _active_cnuid.get()
+    ledger = state['accounts'].setdefault(cnuid, {'stations': {}, 'saleBatches': {}}) if cnuid else {}
+    # Runtime aliases only. No unverified account can read the legacy ledger.
+    state['stations'] = ledger.setdefault('stations', {})
+    state['saleBatches'] = ledger.setdefault('saleBatches', {})
     return state
 
 
 def _save_production_state(state: Dict) -> None:
+    cnuid = _active_cnuid.get()
+    if cnuid:
+        state = {**state, 'accounts': dict(state.get('accounts', {})), 'lastCnuid': cnuid}
+        state['accounts'][cnuid] = {'stations': state.pop('stations', {}), 'saleBatches': state.pop('saleBatches', {})}
+    state = migrate_production_state(state)
     PRODUCTION_STATE_PATH.parent.mkdir(parents=True, exist_ok=True)
     tmp_path = PRODUCTION_STATE_PATH.with_suffix(".json.tmp")
     with tmp_path.open("w", encoding="utf-8") as handle:
@@ -305,6 +491,9 @@ def _record_station_production(report: Dict) -> None:
         "outputQuantity": report.get("outputQuantity"),
         "expectedRevenue": report.get("expectedRevenue"),
         "estimatedCost": report.get("estimatedCost"),
+        "fullMaterialCost": report.get("fullMaterialCost"),
+        "purchaseSpend": report.get("purchaseSpend"),
+        "costBasis": report.get("costBasis"),
         "updatedAt": datetime.now().isoformat(timespec="seconds"),
     }
     _save_production_state(state)
@@ -347,6 +536,9 @@ def _record_collected_production(station_name: str, *, identity_verified: bool) 
                 "itemName": record["itemName"], "quantity": quantity,
                 "expectedRevenue": revenue, "status": "pending",
                 "collectedAt": datetime.now().isoformat(timespec="seconds"),
+                "fullMaterialCost": record.get("fullMaterialCost"),
+                "purchaseSpend": record.get("purchaseSpend"),
+                "costBasis": record.get("costBasis"),
             })
     _save_production_state(state)
     return record
@@ -613,11 +805,7 @@ def _merge_runtime_economics(evaluation: Dict, runtime: Dict) -> Dict:
         merged["unitExpectedRevenue"] = runtime_unit_revenue
         merged["expectedRevenue"] = float(runtime_unit_revenue) * output_quantity
     elif runtime_unit_revenue is not None:
-        merged.setdefault("runtimeWarnings", []).append(
-            f"ignored implausible unit revenue: {runtime_unit_revenue}"
-        )
-        if configured_unit_revenue is not None:
-            merged["expectedRevenue"] = float(configured_unit_revenue) * output_quantity
+        raise ValueError(f'界面税后收入 {runtime_unit_revenue} 远低于行情，需复核；不使用旧高报价替代')
     elif runtime.get("unitExpectedRevenue") is not None:
         merged["unitExpectedRevenue"] = runtime["unitExpectedRevenue"]
         merged["expectedRevenue"] = float(runtime["unitExpectedRevenue"]) * output_quantity
@@ -861,6 +1049,97 @@ def ensure_game_window_front() -> Dict:
     )
 
 
+def classify_navigation_screen(image, items):
+    """Positive screen evidence only; in-match markers always veto navigation."""
+    texts = [re.sub(r'\s+', '', i['text']) for i in items]
+    if any(marker in text for text in texts for marker in POPUP_COMBAT_MARKERS):
+        return 'unsafe'
+    top = [re.sub(r'\s+', '', i['text']) for i in items if i['box']['y'] < image.height * .14]
+    bottom = ''.join(i['text'] for i in items if i['box']['y'] > image.height * .90)
+    if '游戏' in top and any(t in top for t in ('键盘&鼠标', '视频', '控制器', '音频', '界面')) \
+            and re.search(r'Esc', bottom, re.IGNORECASE) and '返回' in bottom:
+        return 'settings'
+    tabs = {'开始游戏', '仓库', '特战干员', '部门', '交易行', '特勤处', '改枪台'}
+    detected = {i['text'].strip() for i in items if i['box']['y'] < image.height * .12} & tabs
+    if '特勤处' in detected and len(detected) >= 2:
+        return 'lobby'
+    back = re.search(r'Esc', bottom, re.IGNORECASE) and '返回' in bottom
+    market_tabs = {i['text'].strip().lstrip('①') for i in items if i['box']['y'] < image.height * .20}
+    if back and len(market_tabs & {'购买', '出售', '交易记录'}) >= 2:
+        return 'market'
+    recipe_filters = {re.sub(r'\s+', '', i['text']) for i in items
+                      if i.get('box', {}).get('y', image.height) < image.height * .20
+                      and i.get('box', {}).get('x', image.width) < image.width * .30}
+    modal_bottom = ''.join(i['text'] for i in items if i.get('box', {}).get('y', image.height) > image.height * .82)
+    modal_back = bool(re.search(r'Esc', modal_bottom, re.IGNORECASE) and '返回' in modal_bottom)
+    if (back and any(t in text for text in texts for t in ('请放入生产图纸', '已解锁'))) or (
+            back and len(recipe_filters & {'价格', '品质', '全部类型'}) >= 2
+            and any(t in text for text in texts for t in ('参考价格', '剩余时间', '键补齐', '中止', '领取'))) or (
+            modal_back and any('一键补齐清单' in text for text in texts)):
+        return 'recipe'
+    if back and '升级制造' in texts and sum(label in texts for label in STATION_LABELS.values()) >= 2:
+        return 'base_map'
+    joined = ''.join(texts)
+    mode_select = ('烽火地带' in joined and '前往游玩' in joined) or (
+        len(set(top) & {'常驻', '精选', '战役'}) >= 2 and ('选择' in texts or '烽火地带' in joined))
+    if mode_select or _detect_structural_popup_dismiss(image, items) is not None or '与三角洲行动网络断开' in joined:
+        return 'pre_lobby'
+    if 'Tab' in joined and '开始游戏' in joined:
+        return 'base_entry'
+    return 'unknown'
+
+
+class UnsafeNavigation(RuntimeError):
+    """Navigation stopped. Exit cleanup must not start a new sequence of inputs."""
+
+
+def ensure_manufacturing(background=False) -> Dict:
+    """Recover a verified out-of-match page; never escape blindly or close a match."""
+    overview = check_teqinchu_overview()
+    steps = [overview]
+    if overview.get('success'):
+        return _result('ensure_manufacturing', safe=True, overview=overview, steps=steps)
+    path = overview.get('screenshotPath') or take_screenshot(WINDOW_TITLE)
+    origin = None
+    for escapes in range(3):
+        image = _load_screenshot(path)
+        ocr = read_rapidocr_items(image)
+        overview = check_teqinchu_overview(screenshot_path=path, ocr=ocr)
+        if overview.get('success'):
+            return _result('ensure_manufacturing', safe=True, overview=overview, steps=steps)
+        kind = classify_navigation_screen(image, ocr['items'])
+        steps.append({'screen': kind, 'screenshotPath': path})
+        if escapes == 0 and kind == 'pre_lobby':
+            return _result('ensure_manufacturing', safe=False, reason='pre_lobby_startup',
+                           detectedState='pre_lobby', overview=overview, steps=steps, screenshotPath=path)
+        if kind == 'lobby':
+            matches = [i for i in ocr['items'] if i['text'].strip() == '特勤处'
+                       and i['box']['y'] < image.height * .12]
+            if len(matches) != 1 or not click(int(matches[0]['box']['x']), int(matches[0]['box']['y']),
+                                             WINDOW_TITLE, background=background):
+                break
+            time.sleep(.8)
+            # Existing verified base/tab-transition handling, from a proven lobby only.
+            safe = check_game_safe_for_automation()
+            if safe.get('safe') and safe.get('overview', {}).get('success'):
+                return {**safe, 'steps': steps}
+            break
+        if escapes == 0 and kind == 'base_entry':
+            safe = check_game_safe_for_automation()
+            if safe.get('safe') and safe.get('overview', {}).get('success'):
+                return {**safe, 'steps': steps}
+            break
+        allowed = (escapes == 0 and kind in ('settings', 'market', 'recipe', 'base_map')) or (
+            escapes == 1 and origin in ('market', 'recipe') and kind in ('market', 'recipe'))
+        if not allowed:
+            break
+        origin = origin or kind
+        press_key('esc')
+        time.sleep(.6)
+        path = take_screenshot(WINDOW_TITLE)
+    return _result('ensure_manufacturing', safe=False, reason='unsafe_not_in_lobby', steps=steps, screenshotPath=path)
+
+
 def check_game_safe_for_automation() -> Dict:
     """
     Check if the game is in a safe state for automation.
@@ -880,7 +1159,7 @@ def check_game_safe_for_automation() -> Dict:
             overview=overview,
         )
 
-    idle = check_teqinchu_idle_slot()
+    idle = check_teqinchu_idle_slot(screenshot_path=overview.get('screenshotPath'), ocr=overview.get('ocr'))
     if idle.get("success"):
         return _result(
             "check_game_safe_for_automation",
@@ -897,7 +1176,7 @@ def check_game_safe_for_automation() -> Dict:
         lobby_entry = enter_game_by_tab_prompt()
         if lobby_entry["success"]:
             break
-        recovery_started |= (lobby_entry.get("reason") in ("promotion_dismissed", "intro_skipped", "base_pause_dismissed")
+        recovery_started |= (lobby_entry.get("reason") in ("promotion_dismissed", "intro_skipped", "popup_escaped", "popup_closed", "base_pause_dismissed")
                              or lobby_entry.get("key") == "tab")
         if not recovery_started:
             break
@@ -1188,36 +1467,33 @@ def handle_forced_offline(background: bool = False) -> Dict:
     )
 
 
-def check_teqinchu_idle_slot() -> Dict:
-    path = take_screenshot(WINDOW_TITLE)
+def check_teqinchu_idle_slot(station_name: Optional[str] = None, *, screenshot_path=None, ocr=None) -> Dict:
+    path = screenshot_path or take_screenshot(WINDOW_TITLE)
     image = _load_screenshot(path)
     game_width = image.width
-    ocr_idle = _find_ocr_text_candidates(image, "空闲中")
-    button = ocr_idle.get("candidates", [None])[0] if ocr_idle.get("candidates") else None
-    if not button:
-        idle_slots = find_all_template_matches(
-            image,
-            GAME_ID,
-            "idle_slot",
-            game_width=game_width,
-            threshold=0.75,
-            max_results=10,
-        )
+    if ocr is None:
+        ocr = read_rapidocr_items(image.crop((0, 0, int(image.width * .45), image.height)))
+    idle_slots = _find_idle_slots(image, game_width, threshold=0.75, ocr=ocr)
+    if station_name is not None:
+        station = _find_station_anchor(image, station_name, game_width, ocr=ocr)
+        button = _idle_slot_for_station(station, idle_slots, image.size) if station else None
+    else:
         button = idle_slots[0] if idle_slots else None
     return _result(
         "check_teqinchu_idle",
         success=button is not None,
         idleSlotFound=button is not None,
         idleSlot=button,
-        detectionMethod="rapidocr" if ocr_idle.get("candidates") else "template",
+        detectionMethod="rapidocr" if _find_ocr_item_candidate(ocr['items'], '空闲中') else "template",
         screenshotPath=path,
     )
 
 
-def _find_idle_slots(image: Image.Image, game_width: int, threshold: float = 0.40) -> List[Dict]:
-    ocr_idle = _find_ocr_text_candidates(image, "空闲中")
-    if ocr_idle.get("candidates"):
-        return ocr_idle["candidates"]
+def _find_idle_slots(image: Image.Image, game_width: int, threshold: float = 0.40, ocr: Optional[Dict] = None) -> List[Dict]:
+    candidates = (_find_ocr_item_candidate(ocr['items'], '空闲中') if ocr is not None
+                  else _find_ocr_text_candidates(image, "空闲中").get('candidates', []))
+    if candidates:
+        return candidates
     return find_all_template_matches(
         image,
         GAME_ID,
@@ -1397,11 +1673,13 @@ def _find_yellow_slot_highlight(image: Image.Image, roi: Tuple[int, int, int, in
     }
 
 
-def check_station_complete(station_name: str) -> Dict:
-    path = take_screenshot(WINDOW_TITLE)
+def check_station_complete(station_name: str, *, screenshot_path=None, ocr=None) -> Dict:
+    path = screenshot_path or take_screenshot(WINDOW_TITLE)
     image = _load_screenshot(path)
     game_width = image.width
-    station = _find_station_anchor(image, station_name, game_width)
+    if ocr is None:
+        ocr = read_rapidocr_items(image.crop((0, 0, int(image.width * .45), image.height)))
+    station = _find_station_anchor(image, station_name, game_width, ocr=ocr)
     if not station:
         return _result("check_complete", station=station_name, found=False, complete=False, screenshotPath=path)
 
@@ -1409,10 +1687,10 @@ def check_station_complete(station_name: str) -> Dict:
     badge = _find_yellow_complete_badge(image, roi)
     highlight_roi = _station_slot_highlight_roi(station, image.size)
     highlight = _find_yellow_slot_highlight(image, highlight_roi)
-    idle_slots = _find_idle_slots(image, game_width, threshold=0.75)
+    idle_slots = _find_idle_slots(image, game_width, threshold=0.75, ocr=ocr)
     idle_slot = _idle_slot_for_station(station, idle_slots, image.size)
     due_for_collect, due_record = _station_due_for_collect(station_name)
-    remaining = _read_station_overview_remaining_from_image(image, station)
+    remaining = _read_station_overview_remaining_from_image(image, station, ocr=ocr)
     complete_by_no_timer = bool(
         due_record
         and due_for_collect
@@ -1447,11 +1725,12 @@ def check_station_complete(station_name: str) -> Dict:
     )
 
 
-def check_station_state(station_name: str) -> Dict:
-    path = take_screenshot(WINDOW_TITLE)
+def check_station_state(station_name: str, overview: Dict) -> Dict:
+    path = overview['screenshotPath']
     image = _load_screenshot(path)
     game_width = image.width
-    station = _find_station_anchor(image, station_name, game_width)
+    ocr = overview['ocr']
+    station = overview['foundStations'].get(station_name)
     if not station:
         return _result(
             "check_station_state",
@@ -1467,10 +1746,10 @@ def check_station_state(station_name: str) -> Dict:
     badge = _find_yellow_complete_badge(image, complete_roi)
     highlight_roi = _station_slot_highlight_roi(station, image.size)
     highlight = _find_yellow_slot_highlight(image, highlight_roi)
-    idle_slots = _find_idle_slots(image, game_width, threshold=0.75)
+    idle_slots = _find_idle_slots(image, game_width, threshold=0.75, ocr=ocr)
     idle_slot = _idle_slot_for_station(station, idle_slots, image.size)
     due_for_collect, due_record = _station_due_for_collect(station_name)
-    remaining = _read_station_overview_remaining_from_image(image, station)
+    remaining = _read_station_overview_remaining_from_image(image, station, ocr=ocr)
     complete_by_no_timer = bool(
         due_record
         and due_for_collect
@@ -1520,18 +1799,69 @@ def check_teqinchu_overview(screenshot_path: Optional[str] = None, ocr: Optional
     image = _load_screenshot(path)
     game_width = image.width
     if ocr is None:
-        ocr = read_rapidocr_items(image)
+        ocr = read_rapidocr_items(image.crop((0, 0, int(image.width * .45), image.height)))
     found = {}
     for station_name in STATIONS:
         station = _find_station_anchor(image, station_name, game_width, ocr=ocr)
-        if station:
+        # The map sidebar repeats these labels on the right; only the left
+        # manufacturing cards establish that this is the production overview.
+        if station and station['x'] < image.width * .65:
             found[station_name] = station
+    cnuids = set().union(*(_record_cnuids(item['text']) for item in ocr.get('items', [])
+                          if item.get('box', {}).get('y', image.height) < image.height * .08
+                          and item.get('box', {}).get('x', image.width) < image.width * .45))
+    levels = dict.fromkeys(STATIONS)
+    for name, station in found.items():
+        values = {int(match[1]) for item in ocr.get('items', [])
+                  if abs(item['box']['x'] - station['x']) <= max(station.get('width', 0), image.width * .04)
+                  and station['y'] + station.get('height', 0) / 2 < item['box']['y'] < station['y'] + image.height * .075
+                  for match in [re.search(r'Lv\.?\s*([123])\b', item['text'], re.IGNORECASE)] if match}
+        if len(values) == 1:
+            levels[name] = values.pop()
     return _result(
         "check_teqinchu_overview",
         success=len(found) >= 2,
         foundStations=found,
+        cnuid=next(iter(cnuids)) if len(cnuids) == 1 else None,
+        stationLevels=levels,
+        ocr=ocr,
         screenshotPath=path,
     )
+
+
+def clear_preparation_guide(overview: Dict, result: Dict) -> Dict:
+    """Handle the map tutorial only after run_round has verified the manufacturing account."""
+    items = overview.get('ocr', {}).get('items', [])
+    if not any(i['text'] == '战前准备' for i in items):
+        return overview
+    width, height = _load_screenshot(overview['screenshotPath']).size
+
+    def matches(label, x, y):
+        return any(i['text'] == label and abs(i['box']['x'] / width - x) < .025
+                   and abs(i['box']['y'] / height - y) < .025 for i in items)
+
+    def checked_text(words):
+        joined = ''.join(re.sub(r'\s+', '', i['text']) for i in words)
+        if any(marker in joined for marker in POPUP_SYSTEM_MARKERS + POPUP_COMBAT_MARKERS):
+            raise UnsafeNavigation('preparation_guide_unsafe')
+        return joined
+
+    if not (matches('战前准备', .054, .377) and matches('了解', .068, .595)
+            and matches('已为您选择了适合的地图，并配置了标准制式装备券，开', .142, .412)):
+        return overview
+    checked_text(items)
+    evidence = result['preparationGuide'] = {'before': overview['screenshotPath']}
+    if not press_key('space'):
+        raise UnsafeNavigation('preparation_guide_input_failed')
+    time.sleep(.8)
+    after = check_teqinchu_overview()
+    evidence['after'] = after['screenshotPath']
+    if not after['success'] or after['cnuid'] != overview['cnuid']:
+        raise UnsafeNavigation('preparation_guide_overview_unverified')
+    refreshed = checked_text(after['ocr']['items'])
+    if '战前准备' in refreshed or '已为您选择了适合的地图' in refreshed:
+        raise RuntimeError('preparation_guide_still_visible')
+    return after
 
 
 def _station_overview_card_roi(station: Dict, image_size: Tuple[int, int]) -> Tuple[int, int, int, int]:
@@ -2184,10 +2514,11 @@ def scan_inventory_all_boxes(
     )
 
 
-def _read_station_overview_remaining_from_image(image: Image.Image, station: Dict) -> Dict:
+def _read_station_overview_remaining_from_image(image: Image.Image, station: Dict, ocr: Optional[Dict] = None) -> Dict:
     roi = _station_overview_card_roi(station, image.size)
     try:
-        ocr = read_rapidocr_items(image)
+        if ocr is None:
+            ocr = read_rapidocr_items(image)
     except Exception as exc:
         return {
             "parsed": False,
@@ -2214,17 +2545,18 @@ def _read_station_overview_remaining_from_image(image: Image.Image, station: Dic
     }
 
 
-def read_teqinchu_overview_remaining_times() -> Dict:
+def read_teqinchu_overview_remaining_times(*, screenshot_path=None, ocr=None) -> Dict:
     overview_steps = []
-    path = take_screenshot(WINDOW_TITLE)
+    path = screenshot_path or take_screenshot(WINDOW_TITLE)
     image = _load_screenshot(path)
-    ocr = read_rapidocr_items(image)
+    if ocr is None:
+        ocr = read_rapidocr_items(image.crop((0, 0, int(image.width * .45), image.height)))
     overview = check_teqinchu_overview(screenshot_path=path, ocr=ocr)
     if not overview.get("success"):
         _, overview_steps = _ensure_teqinchu_overview()
         path = take_screenshot(WINDOW_TITLE)
         image = _load_screenshot(path)
-        ocr = read_rapidocr_items(image)
+        ocr = read_rapidocr_items(image.crop((0, 0, int(image.width * .45), image.height)))
         overview = check_teqinchu_overview(screenshot_path=path, ocr=ocr)
     if not overview.get("success"):
         return _result(
@@ -2239,6 +2571,9 @@ def read_teqinchu_overview_remaining_times() -> Dict:
     try:
         stations = {}
         found_stations = overview.get("foundStations", {})
+        idle_slots = _find_idle_slots(image, image.width, threshold=0.75, ocr=ocr)
+        idle_stations = [station for station, anchor in found_stations.items()
+                         if _idle_slot_for_station(anchor, idle_slots, image.size)]
         for station in STATIONS:
             station_button = found_stations.get(station)
             if not station_button:
@@ -2275,6 +2610,9 @@ def read_teqinchu_overview_remaining_times() -> Dict:
             "read_teqinchu_overview_remaining_times",
             success=any(item["parsed"] for item in stations.values()),
             stations=stations,
+            cnuid=overview.get('cnuid'),
+            stationLevels=overview.get('stationLevels', {}),
+            idleStations=idle_stations,
             provider="rapidocr",
             engine=ocr.get("engine"),
             steps=overview_steps,
@@ -2291,9 +2629,10 @@ def read_teqinchu_overview_remaining_times() -> Dict:
         )
 
 
-def sync_overview_remaining_times() -> Dict:
+def sync_overview_remaining_times(*, overview=None) -> Dict:
     now = datetime.now()
-    read = read_teqinchu_overview_remaining_times()
+    read = (read_teqinchu_overview_remaining_times(screenshot_path=overview['screenshotPath'], ocr=overview['ocr'])
+            if overview is not None else read_teqinchu_overview_remaining_times())
     steps = [read]
     if not read.get("success"):
         return _result(
@@ -2301,6 +2640,9 @@ def sync_overview_remaining_times() -> Dict:
             success=False,
             reason=read.get("reason", "no_remaining_times_parsed"),
             updatedStations=[],
+            idleStations=read.get('idleStations', []),
+            cnuid=read.get('cnuid'),
+            stationLevels=read.get('stationLevels', {}),
             steps=steps,
             screenshotPath=read.get("screenshotPath"),
         )
@@ -2333,6 +2675,9 @@ def sync_overview_remaining_times() -> Dict:
         "sync_overview_remaining_times",
         success=bool(updated),
         updatedStations=updated,
+        cnuid=read.get('cnuid'),
+        stationLevels=read.get('stationLevels', {}),
+        idleStations=read.get('idleStations', []),
         skippedStations=skipped,
         steps=steps,
         screenshotPath=read.get("screenshotPath"),
@@ -2343,7 +2688,8 @@ def click_station_idle_slot(station_name: str, background: bool = False) -> Dict
     path = take_screenshot(WINDOW_TITLE)
     image = _load_screenshot(path)
     game_width = image.width
-    station = _find_station_anchor(image, station_name, game_width)
+    ocr = read_rapidocr_items(image.crop((0, 0, int(image.width * .45), image.height)))
+    station = _find_station_anchor(image, station_name, game_width, ocr=ocr)
     if not station:
         return _result(
             "click_station_idle_slot",
@@ -2354,7 +2700,7 @@ def click_station_idle_slot(station_name: str, background: bool = False) -> Dict
             screenshotPath=path,
         )
 
-    idle_slots = _find_idle_slots(image, game_width, threshold=0.75)
+    idle_slots = _find_idle_slots(image, game_width, threshold=0.75, ocr=ocr)
     slot = _idle_slot_for_station(station, idle_slots, image.size)
     if not slot:
         return _result(
@@ -2406,23 +2752,39 @@ def prepare_materials_if_needed(
     background: bool = False,
     expected_revenue: Optional[float] = None,
     profit_guard: bool = True,
+    recipe_materials: Optional[List[Dict]] = None,
+    conservative_revenue: Optional[float] = None,
+    item_name: str = "",
+    pilot=None,
 ) -> Dict:
+    from scripts import round_runtime
+    from scripts.daily_strategy import full_cost, parse_fill_rows
+    round_runtime.require_transaction()
+    if conservative_revenue is not None:
+        conservative_revenue = min(conservative_revenue, expected_revenue)
     steps = []
     one_click_fill = detect_text_by_ocr("一键补齐")
     if not one_click_fill.get("found"):
         one_click_fill = detect_button("one_click_fill")
     steps.append(one_click_fill)
     if not one_click_fill.get("found"):
+        if pilot:
+            raise ValueError('工作台试产需核对补料清单，未见补齐入口')
         produce = detect_text_by_ocr("生产")
         if not produce.get("found"):
             produce = detect_button("produce_button")
         steps.append(produce)
         if produce.get("found"):
+            complete_cost = full_cost(recipe_materials, {}, 0) if recipe_materials is not None else None
+            if complete_cost is not None and conservative_revenue <= complete_cost:
+                return _result('prepare_materials_if_needed', success=True, skipped=True,
+                               reason='expected_profit_negative_after_fill_cost')
             return _result(
                 "prepare_materials_if_needed",
                 needed=False,
                 success=True,
                 estimatedCost=0.0,
+                fullMaterialCost=complete_cost,
                 expectedRevenue=expected_revenue,
                 expectedProfit=expected_revenue if expected_revenue is not None else None,
                 produceButtonFound=True,
@@ -2480,6 +2842,22 @@ def prepare_materials_if_needed(
             steps=steps, screenshotPath=cost_read["screenshotPath"],
         )
     expected_profit = None
+    complete_cost = None
+    if recipe_materials is not None:
+        if pilot:
+            from scripts.workbench_catalog import check_fill
+            check_fill(material_ocr['items'], pilot, estimated_cost)
+        shortages = parse_fill_rows(material_ocr['items'], recipe_materials, estimated_cost,
+                                    int(material_image.width * .80) - int(material_image.width * .30))
+        complete_cost = full_cost(recipe_materials, shortages, estimated_cost)
+        if complete_cost >= conservative_revenue:
+            press_key('esc')
+            return _result('prepare_materials_if_needed', success=True, skipped=True,
+                           reason='expected_profit_negative_after_fill_cost', fullMaterialCost=complete_cost)
+    if round_runtime.current is not None and estimated_cost is not None:
+        if round_runtime.current.data['spent'] + estimated_cost > round_runtime.current.data['limit']:
+            press_key('esc')
+            return _result('prepare_materials_if_needed', success=True, skipped=True, reason='round_budget_exceeded')
     if estimated_cost is not None and expected_revenue is not None:
         expected_profit = float(expected_revenue) - float(estimated_cost)
         if profit_guard and expected_profit < 0:
@@ -2498,6 +2876,16 @@ def prepare_materials_if_needed(
                 screenshotPath=cost_read.get("screenshotPath"),
             )
 
+    round_runtime.require_transaction()
+    if round_runtime.current is not None:
+        final_cost = read_screen_metric('fill_confirm_cost')
+        if not final_cost.get('success') or final_cost['value'] != estimated_cost:
+            raise ValueError('补料报价发生变化，本次不付款')
+        if pilot:
+            final_image = _load_screenshot(final_cost['screenshotPath'])
+            check_fill(read_rapidocr_items(final_image.crop((576, 237, 1536, 691)))['items'], pilot, estimated_cost)
+            steps.append(final_cost)
+        round_runtime.current.reserve_purchase(item_name, estimated_cost)
     confirm_click = click_fill_confirm(background=background)
     steps.append(confirm_click)
     if not confirm_click.get("clicked"):
@@ -2517,6 +2905,8 @@ def prepare_materials_if_needed(
     steps.append(produce)
     price_change_confirm = None
     if not produce.get("found"):
+        if round_runtime.current is not None:
+            raise RuntimeError('付款后未确认材料就绪；可能存在涨价提示，保留待核对且禁止自动重买')
         price_change_confirm = click_price_change_confirm(background=background)
         steps.append(price_change_confirm)
         if price_change_confirm.get("clicked"):
@@ -2537,12 +2927,15 @@ def prepare_materials_if_needed(
             if retry.get("found"):
                 produce = retry
                 break
+    if produce.get('found') and round_runtime.current is not None:
+        round_runtime.current.confirm_purchase()
     return _result(
         "prepare_materials_if_needed",
         needed=True,
         success=produce.get("found", False),
         reason=None if produce.get("found") else "produce_button_not_found_after_fill",
         estimatedCost=estimated_cost,
+        fullMaterialCost=complete_cost,
         expectedRevenue=expected_revenue,
         expectedProfit=expected_profit,
         produceButtonFound=produce.get("found", False),
@@ -2563,19 +2956,32 @@ def click_produce_button(background: bool = False) -> Dict:
     return produce_click
 
 
-def click_collect_button_if_visible(background: bool = False, expected_item_name: Optional[str] = None) -> Dict:
+def _read_collection_title() -> Dict:
+    path = take_screenshot(WINDOW_TITLE)
+    image = _load_screenshot(path)
+    # This includes the top-center notice, outside the overview's left 45%.
+    title = image.crop((int(image.width * 0.32), int(image.height * 0.11),
+                        int(image.width * 0.96), int(image.height * 0.20)))
+    texts = [item['text'] for item in read_rapidocr_items(title)['items']]
+    names = [_normalize_ocr_match_text(re.sub(r"\s*[*×]\s*\d+\s*$", '', text)) for text in texts]
+    return _result('read_collection_title', names=names, ocrTexts=texts,
+                   reason='warehouse_full' if any('仓库空间不足' in name for name in names) else None,
+                   screenshotPath=path)
+
+
+def click_collect_button_if_visible(background: bool = False, expected_item_name: Optional[str] = None,
+                                    *, retry: bool = False) -> Dict:
+    title = _read_collection_title()
+    if title['reason'] == 'warehouse_full':
+        return {**title, 'clicked': False, 'identityVerified': False}
     if expected_item_name:
-        image = _load_screenshot(take_screenshot(WINDOW_TITLE))
-        title = image.crop((int(image.width * 0.32), int(image.height * 0.11),
-                            int(image.width * 0.96), int(image.height * 0.20)))
-        names = [_normalize_ocr_match_text(re.sub(r"\s*[*×]\s*\d+\s*$", "", item["text"]))
-                 for item in read_rapidocr_items(title)["items"]]
-        if _normalize_ocr_match_text(expected_item_name) not in names:
+        if _normalize_ocr_match_text(expected_item_name) not in title['names']:
             return _result("click_collect_button_if_visible", clicked=False, identityVerified=False,
-                           reason="collection_title_not_verified")
-    collect_click = click_text_by_ocr("收取", background=background)
+                           reason="collection_title_not_verified", screenshotPath=title['screenshotPath'])
+    click_options = {'transaction_guard': True} if retry else {}
+    collect_click = click_text_by_ocr("收取", background=background, **click_options)
     if not collect_click.get("clicked"):
-        collect_click = click_button("collect_button", background=background)
+        collect_click = click_button("collect_button", background=background, **click_options)
     collect_click["action"] = "click_collect_button_if_visible"
     collect_click["identityVerified"] = bool(expected_item_name and collect_click.get("clicked"))
     if not collect_click.get("clicked"):
@@ -2593,7 +2999,8 @@ def _collection_card_matches(image: Image.Image, station: Dict, item_name: str) 
     return _normalize_ocr_match_text(item_name) in names
 
 
-def collect_station_if_complete(station_name: str, background: bool = False, ensure_window: bool = True) -> Dict:
+def collect_station_if_complete(station_name: str, background: bool = False, ensure_window: bool = True,
+                                *, retry: bool = False) -> Dict:
     steps = []
     record = _load_production_state()["stations"].get(station_name, {})
     expected_name = record.get("itemName") if record.get("outputQuantity") else None
@@ -2611,17 +3018,27 @@ def collect_station_if_complete(station_name: str, background: bool = False, ens
         )
         steps.append(dismiss_possible_reward_overlay())
 
-    current_collect = click_collect_button_if_visible(background=background, expected_item_name=expected_name)
+    overview = check_teqinchu_overview()
+    steps.append(overview)
+    current_collect = ({'clicked': False, 'reason': 'already_in_overview'} if overview.get('success')
+                       else click_collect_button_if_visible(background=background, expected_item_name=expected_name,
+                                                            **({'retry': True} if retry else {})))
     steps.append(current_collect)
+    if current_collect.get('reason') == 'warehouse_full':
+        return _result('collect_station', station=station_name, complete=True, collected=False,
+                       reason='warehouse_full', steps=steps, screenshotPath=current_collect['screenshotPath'])
     if current_collect.get("clicked"):
         time.sleep(0.8)
+        notice = _read_collection_title()
+        steps.append(notice)
+        if notice['reason'] == 'warehouse_full':
+            return _result('collect_station', station=station_name, complete=True, collected=False,
+                           reason='warehouse_full', steps=steps, screenshotPath=notice['screenshotPath'])
         steps.append(dismiss_possible_reward_overlay())
         time.sleep(0.5)
-        idle = check_teqinchu_idle_slot()
+        idle = check_teqinchu_idle_slot(station_name=station_name)
         idle["action"] = "check_teqinchu_idle_after_current_detail_collect"
         steps.append(idle)
-        if expected_name and idle.get("success"):
-            idle["success"] = station_name in _detect_visual_idle_stations()
         if idle.get("success"):
             _record_collected_production(station_name, identity_verified=current_collect.get("identityVerified", False))
         return _result(
@@ -2635,26 +3052,16 @@ def collect_station_if_complete(station_name: str, background: bool = False, ens
             screenshotPath=idle.get("screenshotPath"),
         )
 
-    overview = check_teqinchu_overview()
-    steps.append(overview)
     if not overview.get("success"):
-        for index in range(2):
-            press_key("esc")
-            time.sleep(0.6)
-            overview = check_teqinchu_overview()
-            overview["action"] = f"check_teqinchu_overview_after_escape_{index + 1}"
-            steps.append(overview)
-            if overview.get("success"):
-                break
+        safe = ensure_manufacturing(background=background)
+        steps.append(safe)
+        if not safe['safe']:
+            return _result('collect_station', station=station_name, complete=False, collected=False,
+                           reason='unsafe_not_in_lobby', steps=steps, screenshotPath=safe['screenshotPath'])
+        overview = safe['overview']
 
-    if not overview.get("success"):
-        entry = click_text_by_ocr("特勤处", background=background)
-        if not entry.get("clicked"):
-            entry = click_button("teqinchu", background=background)
-        steps.append(entry)
-        time.sleep(0.5)
-
-    complete = check_station_complete(station_name)
+    complete = (check_station_complete(station_name, screenshot_path=overview['screenshotPath'], ocr=overview['ocr'])
+                if overview.get('success') else check_station_complete(station_name))
     steps.append(complete)
     station = complete.get("stationButton")
     due_for_collect, due_record = _station_due_for_collect(station_name)
@@ -2696,7 +3103,7 @@ def collect_station_if_complete(station_name: str, background: bool = False, ens
     # (3) due_without_yellow + NOT idle: still producing → skip, do NOT click
     if not complete.get("complete"):
         # due_without_yellow: no yellow badge, item might still be producing
-        idle_check = check_teqinchu_idle_slot()
+        idle_check = check_teqinchu_idle_slot(station_name=station_name)
         idle_check["action"] = "check_idle_before_due_without_yellow_click"
         steps.append(idle_check)
         if idle_check.get("success"):
@@ -2737,28 +3144,61 @@ def collect_station_if_complete(station_name: str, background: bool = False, ens
                            reason="collection_card_name_not_verified", steps=steps,
                            screenshotPath=complete["screenshotPath"])
     collect_x = int(station["x"])
-    collect_y = int(station["y"]) + 300
+    collect_y = int(station["y"]) + _scale_y(_load_screenshot(complete['screenshotPath']).size, 300)
+    if retry:
+        round_runtime.require_transaction()
     clicked = click(collect_x, collect_y, WINDOW_TITLE, background=background)
     time.sleep(0.8)
-    collect_button = click_collect_button_if_visible(background=background, expected_item_name=expected_name)
+    collect_button = click_collect_button_if_visible(background=background, expected_item_name=expected_name,
+                                                     **({'retry': True} if retry else {}))
     steps.append(collect_button)
+    if collect_button.get('reason') == 'warehouse_full':
+        return _result('collect_station', station=station_name, complete=True, collected=False,
+                       reason='warehouse_full', steps=steps, screenshotPath=collect_button['screenshotPath'])
     if collect_button.get("clicked"):
         clicked = True
         time.sleep(0.8)
+        notice = _read_collection_title()
+        steps.append(notice)
+        if notice['reason'] == 'warehouse_full':
+            return _result('collect_station', station=station_name, complete=True, collected=False,
+                           reason='warehouse_full', steps=steps, screenshotPath=notice['screenshotPath'])
         steps.append(dismiss_possible_reward_overlay())
         time.sleep(0.5)
-    idle = check_teqinchu_idle_slot()
+    idle = check_teqinchu_idle_slot(station_name=station_name)
     steps.append(idle)
+    post_reward_level = None
     if clicked and not idle.get("success"):
-        steps.append(dismiss_possible_reward_overlay())
-        time.sleep(0.5)
-        idle = check_teqinchu_idle_slot()
+        # The reward can remain visible after Space. Never repeat the collection click.
+        path = idle["screenshotPath"]
+        returned = False
+        for _ in range(1 if collect_button.get("clicked") else 2):
+            image = _load_screenshot(path)
+            items = read_rapidocr_items(image)["items"]
+            popup = _detect_structural_popup_dismiss(image, items)
+            if not (popup and popup["action"] == "space"
+                    and re.sub(r"\s+", "", popup["text"]) == "继续"
+                    and any(re.sub(r"\s+", "", item["text"]) == "获得奖励" for item in items)):
+                break
+            steps.append(dismiss_possible_reward_overlay())
+            time.sleep(0.5)
+            overview = check_teqinchu_overview()
+            steps.append(overview)
+            path = overview["screenshotPath"]
+            if overview["success"]:
+                returned = bool(overview.get("cnuid") and overview["cnuid"] == _active_cnuid.get())
+                break
+        if not returned:
+            return _result("collect_station", station=station_name, complete=True, collected=False,
+                           reason="unsafe_not_in_lobby", steps=steps, screenshotPath=path,
+                           click={"x": collect_x, "y": collect_y, "success": clicked})
+        idle = check_teqinchu_idle_slot(station_name=station_name, screenshot_path=path, ocr=overview["ocr"])
         idle["action"] = "check_teqinchu_idle_after_reward_dismiss"
         steps.append(idle)
+        if idle["success"]:
+            post_reward_level = overview["stationLevels"][station_name]
 
     collected = bool(clicked and idle.get("success"))
-    if collected and expected_name:
-        collected = station_name in _detect_visual_idle_stations()
     if collected:
         _record_collected_production(station_name, identity_verified=card_verified or collect_button.get("identityVerified", False))
 
@@ -2768,6 +3208,7 @@ def collect_station_if_complete(station_name: str, background: bool = False, ens
         complete=True,
         completeMode="yellow" if complete.get("complete") else "due_without_yellow",
         collected=collected,
+        postRewardLevel=post_reward_level,
         click={"x": collect_x, "y": collect_y, "success": clicked},
         idleVerified=idle.get("success"),
         steps=steps,
@@ -2775,10 +3216,18 @@ def collect_station_if_complete(station_name: str, background: bool = False, ens
     )
 
 
-def collect_completed_stations(background: bool = False, skip_stations: Tuple[str, ...] = ()) -> Dict:
-    steps = []
-    collected = []
-    skipped = []
+def collect_completed_stations(background: bool = False, skip_stations: Tuple[str, ...] = (),
+                               *, result: Optional[Dict] = None, retry: bool = False) -> Dict:
+    summary = result if result is not None else {}
+    steps = summary.setdefault('steps', [])
+    collected = summary.setdefault('collected', [])
+    skipped = summary.setdefault('skipped', [])
+    warehouse_full = summary.setdefault('warehouseFull', [])
+    summary.update(_result('collect_completed', steps=steps, collected=collected, skipped=skipped,
+                           warehouseFull=warehouse_full))
+    if all(station in skip_stations for station in STATIONS):
+        skipped.extend(STATIONS)
+        return summary
     window_ready = ensure_game_window_front()
     steps.append(window_ready)
     if not window_ready.get("success"):
@@ -2810,72 +3259,37 @@ def collect_completed_stations(background: bool = False, skip_stations: Tuple[st
         if station in skip_stations:
             skipped.append(station)
             continue
-        result = collect_station_if_complete(station, background=background, ensure_window=False)
-        steps.append(result)
-        if result.get("collected"):
+        summary['currentStation'] = station
+        station_result = collect_station_if_complete(station, background=background, ensure_window=False,
+                                                     **({'retry': True} if retry else {}))
+        steps.append(station_result)
+        if station_result.get('reason') == 'unsafe_not_in_lobby':
+            summary.update(success=False, reason=station_result['reason'], screenshotPath=station_result['screenshotPath'])
+            record_collection(summary)
+            return summary
+        if station_result.get('reason') == 'warehouse_full':
+            warehouse_full.append(station)
+            summary['reason'] = 'warehouse_full'
+        if station_result.get("collected"):
             collected.append(station)
         else:
             skipped.append(station)
-        print(f"领取检查 {STATION_LABELS[station]}：collected={bool(result.get('collected'))}, reason={result.get('reason')}", flush=True)
+        print(f"领取检查 {STATION_LABELS[station]}：collected={bool(station_result.get('collected'))}, reason={station_result.get('reason')}", flush=True)
         time.sleep(0.4)
     final_path = take_screenshot(WINDOW_TITLE)
-    summary = _result("collect_completed", collected=collected, skipped=skipped, steps=steps, screenshotPath=final_path)
+    summary.update(reason='warehouse_full' if warehouse_full else None, screenshotPath=final_path)
     record_collection(summary)
     return summary
 
 
-def _ensure_teqinchu_overview(background: bool = False, attempts: int = 3) -> Tuple[Dict, List[Dict]]:
-    steps = []
-
-    overview = check_teqinchu_overview()
-    steps.append(overview)
-    if overview.get("success"):
-        idle = check_teqinchu_idle_slot()
-        steps.append(idle)
-        return idle, steps
-
-    idle = check_teqinchu_idle_slot()
+def _ensure_teqinchu_overview(background: bool = False) -> Tuple[Dict, List[Dict]]:
+    safe = ensure_manufacturing(background=background)
+    steps = [safe]
+    if not safe['safe']:
+        return {'success': False, 'reason': 'unsafe_not_in_lobby', 'screenshotPath': safe.get('screenshotPath')}, steps
+    overview = safe['overview']
+    idle = check_teqinchu_idle_slot(screenshot_path=overview['screenshotPath'], ocr=overview['ocr'])
     steps.append(idle)
-    if idle.get("success"):
-        return idle, steps
-
-    entry = click_text_by_ocr("特勤处", background=background)
-    if not entry.get("clicked"):
-        entry = click_button("teqinchu", background=background)
-    steps.append(entry)
-    time.sleep(0.5)
-    idle = check_teqinchu_idle_slot()
-    steps.append(idle)
-    if idle.get("success"):
-        return idle, steps
-
-    for index in range(attempts):
-        press_key("esc")
-        time.sleep(0.6)
-        overview = check_teqinchu_overview()
-        overview["action"] = f"check_teqinchu_overview_after_escape_{index + 1}"
-        steps.append(overview)
-        if overview.get("success"):
-            idle = check_teqinchu_idle_slot()
-            steps.append(idle)
-            return idle, steps
-
-        after_escape = check_teqinchu_idle_slot()
-        after_escape["action"] = f"check_teqinchu_idle_after_escape_{index + 1}"
-        steps.append(after_escape)
-        if after_escape.get("success"):
-            return after_escape, steps
-
-        entry = click_text_by_ocr("特勤处", background=background)
-        if not entry.get("clicked"):
-            entry = click_button("teqinchu", background=background)
-        steps.append(entry)
-        time.sleep(0.5)
-        idle = check_teqinchu_idle_slot()
-        steps.append(idle)
-        if idle.get("success"):
-            return idle, steps
-
     return idle, steps
 
 
@@ -2967,6 +3381,7 @@ def click_text_by_ocr(
     background: bool = False,
     roi: Optional[Tuple[int, int, int, int]] = None,
     capture_after: bool = True,
+    transaction_guard: bool = False,
 ) -> Dict:
     detected = detect_text_by_ocr(text, roi=roi)
     target = detected.get("bestMatch")
@@ -2975,6 +3390,8 @@ def click_text_by_ocr(
         detected["clicked"] = False
         return detected
 
+    if transaction_guard:
+        round_runtime.require_transaction()
     clicked = click(int(target["x"]), int(target["y"]), WINDOW_TITLE, background=background)
     time.sleep(0.5)
     after_path = take_screenshot(WINDOW_TITLE) if capture_after else None
@@ -3443,23 +3860,8 @@ def _click_client_point(point: Tuple[int, int], background: bool = False) -> boo
 
 
 def _click_client_point_pyautogui(point: Tuple[int, int]) -> bool:
-    try:
-        import pyautogui
-    except Exception:
-        return False
-    if not activate_window(WINDOW_TITLE):
-        return False
-    win = get_window_info(WINDOW_TITLE)
-    if not win:
-        return False
-    try:
-        pyautogui.FAILSAFE = False
-        pyautogui.moveTo(win["left"] + point[0], win["top"] + point[1], duration=0.12)
-        time.sleep(0.08)
-        pyautogui.click()
-        return True
-    except Exception:
-        return False
+    # Retain the legacy call site while using tagged, permission-checked input.
+    return _click_client_point(point)
 
 
 def _click_market_point(point: Tuple[float, float], image: Image.Image, background: bool = False) -> Dict:
@@ -4268,9 +4670,13 @@ def _find_ocr_item_candidate(items: List[Dict], query: str) -> List[Dict]:
 def click_item_by_ocr_text(
     item_name: str,
     background: bool = False,
-    max_scrolls: int = 8,
-    scroll_delta: int = -780,
+    max_scrolls: int = 64,
+    scroll_delta: int = -600,
+    recipe_scan: Optional[Dict] = None,
 ) -> Dict:
+    from scripts.round_runtime import count, require_transaction
+
+    require_transaction()
     path = take_screenshot(WINDOW_TITLE)
     image = _load_screenshot(path)
     query = _normalize_ocr_match_text(item_name)
@@ -4278,28 +4684,74 @@ def click_item_by_ocr_text(
         return _result("click_item_by_ocr_text", itemName=item_name, found=False, reason="empty_query", screenshotPath=path)
 
     attempts = []
-    seen_signatures = set()
     last_path = path
     last_ocr_texts = []
+    scan = recipe_scan if recipe_scan is not None else {}
+    matches = scan.setdefault('matches', {})
+    known = matches.get(query)
+    if scan.get('complete') and known is None:
+        return _result('click_item_by_ocr_text', itemName=item_name, found=False,
+                       reason='recipe_not_found', bottomDetected=True, attempts=[], screenshotPath=path)
+    first_page = known['page'] if known else max(0, scan.get('scannedThrough', -1))
+    scroll_x, scroll_y = _production_item_list_scroll_point(image)
+    if 'page' not in scan or first_page < scan['page']:
+        require_transaction()
+        if not scroll(scroll_x, scroll_y, WINDOW_TITLE, wheel_delta=12000, background=background):
+            raise RuntimeError('无法定位配方列表起点')
+        scan['page'] = 0
+        time.sleep(.3)
+    while scan['page'] < first_page:
+        require_transaction()
+        if not scroll(scroll_x, scroll_y, WINDOW_TITLE, wheel_delta=scroll_delta, background=background):
+            raise RuntimeError('无法定位已识别配方页')
+        scan['page'] += 1
+        time.sleep(.15)
+    last_path = take_screenshot(WINDOW_TITLE)
+    image = _load_screenshot(last_path)
 
-    for attempt in range(max_scrolls + 1):
-        try:
-            ocr = read_rapidocr_items(image)
-        except Exception as exc:
-            return _result(
-                "click_item_by_ocr_text",
-                itemName=item_name,
-                found=False,
-                reason="rapidocr_error",
-                error=str(exc),
-                attempts=attempts,
-                screenshotPath=last_path,
-            )
-
-        items = ocr.get("items", [])
+    for attempt in range(first_page, max_scrolls + 1):
+        require_transaction()
+        count('recipePages')
+        # Preserve the frame origin; filter out headers, icon counts and detail
+        # text before matching or deciding that scrolling reached the bottom.
+        ocr = read_rapidocr_items(image.crop((0, 0, int(image.width * .35), image.height)))
+        require_transaction()
+        items = sorted([item for item in ocr.get('items', [])
+                        if image.width * .095 <= item['box']['x'] < image.width * .28
+                        and image.height * .15 <= item['box']['y'] < image.height * .91
+                        and _normalize_ocr_match_text(item['text'])],
+                       key=lambda item: item['box']['y'])
+        for item in items:
+            matches.setdefault(_normalize_ocr_match_text(item['text']),
+                               {'page': attempt, 'x': item['box']['x'], 'y': item['box']['y'],
+                                'text': item['text']})
         last_ocr_texts = [item.get("text") for item in items]
         signature = _ocr_visible_text_signature(items)
+        positions = [item['box']['y'] for item in items]
+        previous_positions = scan.get('rowPositions', [])
+        if (attempt > scan.get('scannedThrough', -1) and signature
+                and signature == scan.get('signature')
+                and len(positions) == len(previous_positions)
+                and all(abs(y - old) <= 3 for y, old in zip(positions, previous_positions))):
+            scan['complete'] = True
+        if attempt >= scan.get('scannedThrough', -1):
+            scan.update(scannedThrough=attempt, signature=signature, rowPositions=positions)
         candidates = _find_ocr_item_candidate(items, query)
+        if 'workbenchAccount' in scan:
+            labels = ocr['items']
+            ids = set().union(*(_record_cnuids(i['text']) for i in labels if i['box']['y'] < image.height * .08))
+            if ids != {scan['workbenchAccount']} or not any(i['text'] == '全部类型' for i in labels):
+                raise UnsafeNavigation('workbench_list_unverified')
+            if attempt == 0 and not any(i['text'] == '已解锁' for i in labels):
+                raise UnsafeNavigation('workbench_unlocked_header_missing')
+            locked = min((i['box']['y'] for i in labels if re.search(r'Lv\.?\s*[23]\s*解锁', i['text'], re.I)),
+                         default=image.height)
+            if candidates:
+                if len(candidates) != 1 or candidates[0]['text'] != item_name or candidates[0]['y'] >= locked:
+                    raise UnsafeNavigation('workbench_name_or_level_unverified')
+            elif locked < image.height:
+                return _result('click_item_by_ocr_text', found=False, reason='recipe_not_unlocked',
+                               screenshotPath=last_path, attempts=attempts)
         attempts.append(
             {
                 "attempt": attempt,
@@ -4311,6 +4763,7 @@ def click_item_by_ocr_text(
 
         if candidates:
             target = max(candidates, key=lambda item: item.get("score") or 0)
+            require_transaction()
             clicked = click(int(target["x"]), int(target["y"]), WINDOW_TITLE, background=background)
             time.sleep(0.3)
             after_path = take_screenshot(WINDOW_TITLE)
@@ -4325,19 +4778,18 @@ def click_item_by_ocr_text(
                 afterScreenshotPath=after_path,
             )
 
-        if attempt >= max_scrolls:
-            break
-        if signature and signature in seen_signatures:
+        if scan.get('complete'):
             attempts[-1]["bottomDetected"] = True
             break
-        if signature:
-            seen_signatures.add(signature)
+        if attempt >= max_scrolls or known is not None or not items:
+            break
 
-        scroll_x, scroll_y = _production_item_list_scroll_point(image)
+        require_transaction()
         scrolled = scroll(scroll_x, scroll_y, WINDOW_TITLE, wheel_delta=scroll_delta, background=background)
         attempts[-1]["scroll"] = {"x": scroll_x, "y": scroll_y, "wheelDelta": scroll_delta, "success": scrolled}
         if not scrolled:
             break
+        scan['page'] = attempt + 1
         time.sleep(0.45)
         last_path = take_screenshot(WINDOW_TITLE)
         image = _load_screenshot(last_path)
@@ -4346,11 +4798,82 @@ def click_item_by_ocr_text(
         "click_item_by_ocr_text",
         itemName=item_name,
         found=False,
-        reason="ocr_text_not_found_after_scroll",
+        reason='recipe_not_found' if scan.get('complete') and known is None else 'recipe_scan_incomplete',
+        bottomDetected=bool(scan.get('complete')),
         attempts=attempts,
         ocrTexts=last_ocr_texts,
         screenshotPath=last_path,
     )
+
+
+def workbench_detail(image, uid, item, evidence):
+    from scripts.workbench_catalog import check_detail
+    if image.size != (1920, 1080):
+        raise UnsafeNavigation('workbench_size_unverified')
+    words = read_rapidocr_items(image)['items']
+    evidence['words'] = words
+    unit = check_detail(words, uid, item)
+    # One visible slot, followed by three empty spaces. Verify the red shortage independently.
+    borders = [np.asarray(image.crop((x, 911, x+65, 912))).mean() for x in (614, 694, 774, 854)]
+    slot = image.crop((610, 905, 687, 984))
+    shortage = read_rapidocr_items(slot.resize((385, 395)))['items']
+    evidence.update(slotBorders=borders, shortage=shortage, taxAfterUnit=unit)
+    if borders[0] < 60 or max(borders[1:]) >= 50 or [i['text'] for i in shortage] != ['0/1']:
+        raise ValueError('工作台单槽缺料数量未确认')
+    return unit
+
+
+def preview_workbench(overview, item, evidence, *, trial=False):
+    from scripts.price_trends import CHINA
+
+    if overview['stationLevels'].get('workbench') != 1 or item['station'] != 'workbench':
+        raise RuntimeError('workbench_level_not_verified')
+    if datetime.now(CHINA) >= datetime.fromisoformat(item['validUntil']):
+        raise RuntimeError('workbench_quote_expired')
+    state = check_station_state('workbench', overview)
+    if state.get('state') != 'idle':
+        raise RuntimeError('workbench_not_idle')
+    round_runtime.require_transaction()
+    entry = click_station_idle_slot('workbench')
+    evidence['entry'] = entry
+    if not entry.get('clicked'):
+        raise RuntimeError('workbench_entry_failed')
+    selected = click_item_by_ocr_text(item['itemName'], max_scrolls=3,
+                                      recipe_scan={'workbenchAccount': overview['cnuid']})
+    evidence['selection'] = selected
+    if not selected.get('clicked'):
+        raise RuntimeError(selected.get('reason', 'workbench_selection_failed'))
+    time.sleep(.5)
+    path = take_screenshot(WINDOW_TITLE)
+    evidence['detail'] = path
+    image = _load_screenshot(path)
+    unit = workbench_detail(image, overview['cnuid'], item, evidence)
+    if trial:
+        if not round_runtime.current or round_runtime.current.data['cnuid'] != overview['cnuid']:
+            raise UnsafeNavigation('workbench_trial_account_changed')
+        economics = item['economics']
+        evaluation = _merge_runtime_economics(evaluate_production_item('workbench', item['itemName']), economics)
+        net = unit * economics['outputQuantity']
+        limit = min(item['conservativeRevenue'], net * min(1, item['median'] / item['marketUnitPrice']))
+        if limit <= economics['estimatedCost']:
+            raise ValueError('工作台实时保守收入不足')
+        overrides = dict(materials=item['materials'], conservativeRevenue=limit,
+                         costBasis=dict(method='owned_market_value_plus_actual_purchase',
+                                        materials=item['materials'], quotedAt=item['timestamp']))
+        evidence['production'] = _start_selected('workbench', item['itemName'], evaluation,
+            dict(unitExpectedRevenue=unit, outputQuantity=economics['outputQuantity']),
+            overrides, False, True, [], pilot=item)
+    back = ensure_manufacturing()
+    evidence['return'] = back
+    if not back['safe'] or back['overview'].get('cnuid') != overview['cnuid']:
+        raise UnsafeNavigation('workbench_return_unverified')
+    if trial:
+        if not evidence['production'].get('productionInProgress') and not evidence['production'].get('abortVisible'):
+            raise RuntimeError('工作台试产未确认')
+        evidence['sync'] = sync_overview_remaining_times(overview=back['overview'])
+        if not any(s['station'] == 'workbench' and s['remainingSeconds'] > 0
+                   for s in evidence['sync']['updatedStations']):
+            raise RuntimeError('工作台总览倒计时未确认')
 
 
 def produce_station_item(
@@ -4361,8 +4884,13 @@ def produce_station_item(
     ensure_window: bool = True,
     profit_guard: bool = True,
     economic_overrides: Optional[Dict] = None,
+    recipe_scan: Optional[Dict] = None,
+    progress: Optional[Dict] = None,
 ) -> Dict:
     steps = []
+    if progress is not None:
+        progress.update(station=station_name, itemName=item_name, steps=steps,
+                        success=False, reason='in_progress')
 
     if station_name not in STATIONS:
         return _result(
@@ -4388,6 +4916,9 @@ def produce_station_item(
             steps=steps,
         )
 
+    if not dry_run:
+        from scripts.round_runtime import require_transaction
+        require_transaction()
     evaluation = evaluate_production_item(station_name, item_name)
     if economic_overrides:
         evaluation = _merge_runtime_economics(evaluation, economic_overrides)
@@ -4432,85 +4963,60 @@ def produce_station_item(
 
         steps.append(dismiss_possible_reward_overlay())
 
-    _, overview_steps = _ensure_teqinchu_overview(background=background)
-    steps.extend(overview_steps)
-    station_state = check_station_state(station_name)
-    steps.append(station_state)
-
-    if station_state.get("complete"):
-        collection = collect_station_if_complete(station_name, background=background, ensure_window=False)
-        collection["action"] = "collect_station_before_produce"
-        steps.append(collection)
-        if collection.get("collected"):
-            _, retry_steps = _ensure_teqinchu_overview(background=background)
-            for retry_step in retry_steps:
-                retry_step["action"] = f"retry_after_collect_{retry_step.get('action', 'step')}"
-            steps.extend(retry_steps)
-            station_state = check_station_state(station_name)
-            station_state["action"] = "check_station_state_after_collect"
+    if recipe_scan is None or not recipe_scan.get('stationEntered'):
+        # Recheck from a new frame after collection. A verified overview can have no idle slots.
+        for after_collection in (False, True):
+            navigation = ensure_manufacturing(background=background)
+            steps.append(navigation)
+            if not navigation['safe']:
+                return _result('produce_station_item', success=False, station=station_name,
+                               itemName=item_name, reason='unsafe_not_in_lobby', steps=steps,
+                               screenshotPath=navigation['screenshotPath'])
+            station_state = check_station_state(station_name, navigation['overview'])
             steps.append(station_state)
-
-    if station_state.get("state") == "busy_or_not_ready":
-        due_for_collect, due_record = _station_due_for_collect(station_name)
-        if due_record:
-            steps.append(
-                _result(
-                    "check_station_due_for_collect_before_produce",
-                    station=station_name,
-                    due=due_for_collect,
-                    record=due_record,
-                )
-            )
-        if due_for_collect:
+            due = station_state['state'] == 'busy_or_not_ready' and station_state['due']
+            if after_collection or not (station_state.get('complete') or due):
+                break
             collection = collect_station_if_complete(station_name, background=background, ensure_window=False)
-            collection["action"] = "collect_due_station_before_produce"
+            collection["action"] = "collect_station_before_produce"
             steps.append(collection)
-            if collection.get("collected"):
-                _, retry_steps = _ensure_teqinchu_overview(background=background)
-                for retry_step in retry_steps:
-                    retry_step["action"] = f"retry_after_due_collect_{retry_step.get('action', 'step')}"
-                steps.extend(retry_steps)
-                station_state = check_station_state(station_name)
-                station_state["action"] = "check_station_state_after_due_collect"
-                steps.append(station_state)
+            if collection.get('reason') in ('warehouse_full', 'unsafe_not_in_lobby'):
+                return _result('produce_station_item', station=station_name, itemName=item_name,
+                               success=False, reason=collection['reason'], steps=steps,
+                               screenshotPath=collection['screenshotPath'])
+            if not collection.get('collected'):
+                break
 
-    if station_state.get("state") != "idle":
-        return _result(
-            "produce_station_item",
-            success=False,
-            reason=f"station_state_{station_state.get('state', 'unknown')}",
-            stationState=station_state.get("state"),
-            station=station_name,
-            itemName=item_name,
-            steps=steps,
-            screenshotPath=station_state.get("screenshotPath"),
-        )
+        if station_state.get("state") != "idle":
+            return _result(
+                "produce_station_item",
+                success=False,
+                reason=f"station_state_{station_state.get('state', 'unknown')}",
+                stationState=station_state.get("state"),
+                station=station_name,
+                itemName=item_name,
+                steps=steps,
+                screenshotPath=station_state.get("screenshotPath"),
+            )
 
-    idle_click = click_station_idle_slot(station_name, background=background)
-    steps.append(idle_click)
-    if not idle_click.get("clicked"):
-        return _result(
-            "produce_station_item",
-            success=False,
-            reason="station_idle_slot_not_clicked",
-            station=station_name,
-            itemName=item_name,
-            steps=steps,
-            screenshotPath=idle_click.get("screenshotPath"),
-        )
+        idle_click = click_station_idle_slot(station_name, background=background)
+        steps.append(idle_click)
+        if not idle_click.get("clicked"):
+            return _result(
+                "produce_station_item",
+                success=False,
+                reason="station_idle_slot_not_clicked",
+                station=station_name,
+                itemName=item_name,
+                steps=steps,
+                screenshotPath=idle_click.get("screenshotPath"),
+            )
 
-    if not idle_click.get("clicked"):
-        return _result(
-            "produce_station_item",
-            success=False,
-            reason="station_idle_slot_not_clicked",
-            station=station_name,
-            itemName=item_name,
-            steps=steps,
-            screenshotPath=idle_click.get("screenshotPath"),
-        )
+        if recipe_scan is not None:
+            recipe_scan['stationEntered'] = True
 
-    item_click = click_item_by_ocr_text(item_name, background=background)
+    item_click = (click_item_by_ocr_text(item_name, background=background, recipe_scan=recipe_scan)
+                  if recipe_scan is not None else click_item_by_ocr_text(item_name, background=background))
     item_click["action"] = "select_station_item_by_ocr"
     item_click["station"] = station_name
     steps.append(item_click)
@@ -4519,24 +5025,12 @@ def produce_station_item(
         return _result(
             "produce_station_item",
             success=False,
-            reason="item_not_selected",
+            reason=item_click.get('reason', 'item_not_selected'),
             station=station_name,
             itemName=item_name,
             steps=steps,
             screenshotPath=final_path,
         )
-    if not item_click.get("clicked"):
-        final_path = take_screenshot(WINDOW_TITLE)
-        return _result(
-            "produce_station_item",
-            success=False,
-            reason="item_not_selected",
-            station=station_name,
-            itemName=item_name,
-            steps=steps,
-            screenshotPath=final_path,
-        )
-
     selection_path = take_screenshot(WINDOW_TITLE)
     selection_image = _load_screenshot(selection_path)
     title_image = selection_image.crop((
@@ -4591,10 +5085,20 @@ def produce_station_item(
             screenshotPath=final_path,
         )
 
+    return _start_selected(station_name, item_name, evaluation, runtime_economics,
+                           economic_overrides, background, profit_guard, steps)
+
+
+def _start_selected(station_name, item_name, evaluation, runtime_economics, economic_overrides,
+                    background, profit_guard, steps, *, pilot=None):
     material_step = prepare_materials_if_needed(
         background=background,
         expected_revenue=_merge_runtime_economics(evaluation, runtime_economics).get("expectedRevenue"),
         profit_guard=profit_guard,
+        recipe_materials=(economic_overrides or {}).get('materials'),
+        conservative_revenue=(economic_overrides or {}).get('conservativeRevenue'),
+        item_name=item_name,
+        **({'pilot': pilot} if pilot else {}),
     )
     steps.append(material_step)
     if material_step.get("estimatedCost") is not None:
@@ -4626,6 +5130,8 @@ def produce_station_item(
             screenshotPath=material_step.get("screenshotPath"),
         )
 
+    from scripts.round_runtime import require_transaction
+    require_transaction()
     produce_click = click_produce_button(background=background)
     steps.append(produce_click)
     started_at = datetime.now()
@@ -4641,6 +5147,9 @@ def produce_station_item(
         runtime_economics["durationSeconds"] = remaining_time.get("value")
         merged_evaluation = _merge_runtime_economics(evaluation, runtime_economics)
     production_report = _production_report(station_name, item_name, merged_evaluation, started_at)
+    production_report.update(fullMaterialCost=material_step.get('fullMaterialCost'),
+                             purchaseSpend=material_step.get('estimatedCost'),
+                             costBasis=(economic_overrides or {}).get('costBasis') if material_step.get('fullMaterialCost') is not None else None)
     if confirmed_started:
         _record_station_production(production_report)
 
@@ -4669,12 +5178,17 @@ def produce_station_items(
     dry_run: bool = False,
     profit_guard: bool = True,
     economic_overrides: Optional[Dict[str, Dict]] = None,
+    result: Optional[Dict] = None,
 ) -> Dict:
-    steps = []
-    produced = []
-    skipped = []
-    skipped_reasons = {}
-    reports = []
+    capture_progress = result is not None
+    summary = result if result is not None else {}
+    steps = summary.setdefault('steps', [])
+    produced = summary.setdefault('produced', [])
+    skipped = summary.setdefault('skipped', [])
+    skipped_reasons = summary.setdefault('skippedReasons', {})
+    reports = summary.setdefault('productionReports', [])
+    warehouse_full = summary.setdefault('warehouseFull', [])
+    summary['success'] = False
     failures = []
 
     unknown = [station for station in item_specs if station not in STATIONS]
@@ -4727,8 +5241,18 @@ def produce_station_items(
 
         result = None
         candidate_results = []
+        recipe_scan = {}
+        summary['currentStation'] = station
+        station_progress = {'station': station, 'candidateAttempts': candidate_results}
+        if capture_progress:
+            steps.append(station_progress)
         for index, item_name in enumerate(item_names):
+            from scripts.round_runtime import count
+            count('candidateAttempts')
             print(f"制造检查 {STATION_LABELS[station]}：{item_name}", flush=True)
+            candidate_progress = {}
+            if capture_progress:
+                candidate_results.append(candidate_progress)
             result = produce_station_item(
                 station,
                 item_name,
@@ -4737,18 +5261,30 @@ def produce_station_items(
                 ensure_window=False,
                 profit_guard=profit_guard,
                 economic_overrides=(economic_overrides or {}).get(item_name, (economic_overrides or {}).get(station)),
+                recipe_scan=recipe_scan,
+                **({'progress': candidate_progress} if capture_progress else {}),
             )
             result["candidateIndex"] = index
             result["candidateItemName"] = item_name
-            candidate_results.append(result)
-            if result.get("reason") in {"item_not_selected", "selected_item_mismatch", "materials_not_purchasable", "expected_profit_negative_after_fill_cost"} and index < len(item_names) - 1:
+            if capture_progress:
+                candidate_progress.update(result)
+            else:
+                candidate_results.append(result)
+            if result.get("reason") in {"item_not_selected", "recipe_not_found", "recipe_scan_incomplete", "selected_item_mismatch", "materials_not_purchasable", "expected_profit_negative_after_fill_cost", "round_budget_exceeded"} and index < len(item_names) - 1:
                 continue
             break
         if result is None:
             continue
         if len(candidate_results) > 1:
             result = {**result, "candidateAttempts": candidate_results}
-        steps.append(result)
+        if capture_progress:
+            station_progress.update(result)
+        else:
+            steps.append(result)
+        if result.get("reason") == "unsafe_not_in_lobby":
+            summary.update(reason=result["reason"], screenshotPath=result["screenshotPath"],
+                           finalOverviewReady=False)
+            return summary
         if result.get("skipped"):
             skipped.append(station)
             skipped_reasons[station] = result.get("reason")
@@ -4760,16 +5296,20 @@ def produce_station_items(
             failures.append(station)
         if result.get("productionReport"):
             reports.append(result["productionReport"])
+        if result.get('reason') == 'warehouse_full':
+            warehouse_full.append(station)
+            summary.update(reason='warehouse_full', screenshotPath=result.get('screenshotPath'))
         time.sleep(0.5)
 
-    final_overview = _ensure_teqinchu_overview(background=background)
-    final_idle, final_overview_steps = final_overview
+    final_idle, final_overview_steps = _ensure_teqinchu_overview(background=background)
     for step in final_overview_steps:
         step["action"] = f"final_return_to_overview_{step.get('action', 'step')}"
     steps.extend(final_overview_steps)
-
-    final_path = take_screenshot(WINDOW_TITLE)
-    return _result(
+    if final_idle.get('reason') == 'unsafe_not_in_lobby':
+        summary.update(reason=final_idle['reason'], screenshotPath=final_idle['screenshotPath'],
+                       finalOverviewReady=False)
+        return summary
+    summary.update(_result(
         "produce_station_items",
         success=len(failures) == 0,
         dryRun=dry_run,
@@ -4779,11 +5319,12 @@ def produce_station_items(
         skipped=skipped,
         skippedReasons=skipped_reasons,
         productionReports=reports,
-        finalOverviewReady=bool(final_idle.get("success")),
+        finalOverviewReady=True,
         finalOverview=final_idle,
         steps=steps,
-        screenshotPath=final_path,
-    )
+        screenshotPath=final_idle.get('screenshotPath'),
+    ))
+    return summary
 
 
 def produce_762x51mm_m62(
@@ -4811,7 +5352,8 @@ def produce_762x51_example(
     return produce_762x51mm_m62(background=background, dry_run=dry_run, profit_guard=profit_guard)
 
 
-def click_button(button_name: str, threshold: float = 0.8, background: bool = False) -> Dict:
+def click_button(button_name: str, threshold: float = 0.8, background: bool = False,
+                 *, transaction_guard: bool = False) -> Dict:
     path = take_screenshot(WINDOW_TITLE)
     image = _load_screenshot(path)
     game_width = image.width
@@ -4819,6 +5361,8 @@ def click_button(button_name: str, threshold: float = 0.8, background: bool = Fa
     if not button:
         return _result("click_button", buttonName=button_name, found=False, screenshotPath=path)
 
+    if transaction_guard:
+        round_runtime.require_transaction()
     success = click(button["x"], button["y"], WINDOW_TITLE, background=background)
     time.sleep(0.3)
     after_path = take_screenshot(WINDOW_TITLE)

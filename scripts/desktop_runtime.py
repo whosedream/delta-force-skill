@@ -2,6 +2,7 @@
 
 import argparse
 import json
+import re
 import subprocess
 import time
 from contextlib import contextmanager
@@ -107,6 +108,8 @@ def check_game_size():
 
 def ensure_game():
     assert_input_allowed()
+    started = time.monotonic()
+    window_seen_at = None
     from scripts.games import delta_force as game
     from scripts.games import wegame_delta_force as launcher_ui
     from scripts.rapidocr_reader import read_rapidocr_items
@@ -135,12 +138,41 @@ def ensure_game():
     launch_click_attempts = 0
     last_launch_click_at = 0.0
     entry_clicked = False
-    mode_clicked = False
+    card_switch_attempts = 0
+    mode_play_attempts = 0
+    last_mode_play_at = 0.0
+    reconnect_clicked = False
+    popup_attempts_by_signature = {}
+    total_popup_dismissals = 0
+    last_popup_signature = None
+
+    def guard_popup(image, texts):
+        nonlocal total_popup_dismissals, last_popup_signature
+        signature = tuple(sorted(re.sub(r'\s+', '', text).casefold() for text in texts))
+        if signature != last_popup_signature:
+            popup_attempts_by_signature[signature] = 0
+        popup_attempts_by_signature[signature] += 1
+        total_popup_dismissals += 1
+        if popup_attempts_by_signature[signature] > 2 or total_popup_dismissals > 8:
+            image.save(diagnostic_path / 'popup_stalled.png')
+            raise RuntimeError('启动/活动弹窗连续尝试后未关闭，停止重复操作以防误触')
+        last_popup_signature = signature
+
+    def stop_mode_select(result):
+        source = result.get('screenshotPath') or game.take_screenshot(game.WINDOW_TITLE)
+        game._load_screenshot(source).save(diagnostic_path / 'mode_select_stalled.png')
+        raise RuntimeError('模式选择未能进入烽火地带大厅，已停止重复点击')
+
     while time.monotonic() < deadline:
+        assert_input_allowed()
+        from scripts.round_runtime import require_transaction
+        require_transaction()
         report_due = time.monotonic() >= next_report
         if any(window["title"] == "安全功能提示" for window in launcher_ui._visible_windows()):
             raise RuntimeError("游戏出现安全功能提示，请手动查看并处理；自动操作已停止。")
         if get_window_info(game.WINDOW_TITLE):
+            if window_seen_at is None:
+                window_seen_at = time.monotonic()
             if not activate_window(game.WINDOW_TITLE):
                 if report_due:
                     last_state = "游戏窗口已出现，等待恢复到前台"
@@ -151,7 +183,7 @@ def ensure_game():
             # Mode changes can recreate the window at half the desktop size.
             check_game_size()
             try:
-                result = game.enter_game_by_tab_prompt()
+                result = game.enter_game_by_tab_prompt(popup_guard=guard_popup)
             except ScreenshotNotReadyError as exc:
                 last_state = str(exc)
                 print(last_state, flush=True)
@@ -159,13 +191,52 @@ def ensure_game():
                 continue
             if result["success"]:
                 print("已核实进入游戏大厅。", flush=True)
-                return {"success": True, "launched": launch_clicked, "enteredLobby": True}
+                timings = {'waitForWindow': round(window_seen_at - started, 2),
+                           'windowToLobby': round(time.monotonic() - window_seen_at, 2)}
+                print('启动阶段耗时：' + json.dumps(timings), flush=True)
+                return {"success": True, "launched": launch_clicked, "enteredLobby": True, 'timingsSeconds': timings}
             texts = result.get("ocrTexts", result.get("afterOcrTexts", []))
+            if any('与三角洲行动网络断开' in text for text in texts):
+                if reconnect_clicked:
+                    raise RuntimeError('游戏重连后仍然断开，停止本轮；请检查游戏连接。')
+                selected = game.click_text_by_ocr('确认重连', capture_after=False)
+                if not selected.get('clicked'):
+                    raise RuntimeError('游戏网络断开且无法确认重连按钮，停止本轮。')
+                reconnect_clicked = True
+                print('游戏网络断开，已确认重连一次；继续验证大厅。', flush=True)
+                time.sleep(3)
+                continue
             if report_due:
                 last_state = f"游戏加载/登录页面：{result.get('reason', '等待大厅')}；识别文字：{texts}"
                 print(last_state, flush=True)
                 next_report = time.monotonic() + 15
-            if not mode_clicked and any("烽火地带" in text for text in texts) and any("前往游玩" in text for text in texts):
+            if result.get('ocrItems') and result.get('imageSize'):
+                mode_action = game.inspect_mode_select(result['ocrItems'], tuple(result['imageSize']))
+                if mode_action:
+                    if mode_play_attempts >= 2 and time.monotonic() - last_mode_play_at >= 15:
+                        stop_mode_select(result)
+                    if mode_action['state'] == 'switch_card':
+                        if card_switch_attempts >= 3:
+                            stop_mode_select(result)
+                        x, y = mode_action['click']
+                        if not game.click(x, y, game.WINDOW_TITLE, background=False):
+                            raise RuntimeError('无法切换至烽火地带模式。')
+                        card_switch_attempts += 1
+                        print('当前选中非烽火地带，已点击切换至烽火地带卡片。', flush=True)
+                        time.sleep(.6)
+                        continue
+                    if mode_action['state'] == 'ready_to_play' and (mode_play_attempts == 0 or (
+                            mode_play_attempts == 1 and time.monotonic() - last_mode_play_at >= 10)):
+                        x, y = mode_action['click']
+                        if not game.click(x, y, game.WINDOW_TITLE, background=False):
+                            raise RuntimeError('无法进入烽火地带模式。')
+                        mode_play_attempts += 1
+                        last_mode_play_at = time.monotonic()
+                        print('已选择烽火地带，等待大厅。', flush=True)
+                        time.sleep(.5)
+                        continue
+            elif not result.get('ocrItems') and not mode_play_attempts \
+                    and any("烽火地带" in text for text in texts) and any("前往游玩" in text for text in texts):
                 # Loading can stay black after this click. The main loop owns
                 # the next observation and verifies the lobby before success.
                 selected = game.click_text_by_ocr("前往游玩", capture_after=False)
@@ -176,8 +247,14 @@ def ensure_game():
                         time.sleep(3)
                         continue
                     raise RuntimeError("无法进入烽火地带模式。")
-                mode_clicked = True
+                mode_play_attempts += 1
+                last_mode_play_at = time.monotonic()
                 print("已选择烽火地带，等待大厅。", flush=True)
+                time.sleep(.5)
+                continue
+            if result.get('reason') in ('promotion_dismissed', 'intro_skipped', 'popup_escaped', 'popup_closed', 'base_pause_dismissed') or result.get('key') == 'tab':
+                time.sleep(.25)
+                continue
         elif launch_click_attempts < 2 and (
             not launch_click_attempts or time.monotonic() - last_launch_click_at >= 20
         ):
@@ -221,25 +298,28 @@ def close_game():
     import win32con
     import win32gui
     import win32process
+    from scripts import round_runtime
     from scripts.games import delta_force as game
     from scripts.window import get_window_handle
 
     assert_input_allowed()
     hwnd = get_window_handle(game.WINDOW_TITLE)
     if not hwnd:
+        if round_runtime.current is not None:
+            return round_runtime.current.missing_game_window()
         return {"closed": True, "alreadyClosed": True}
     check_game_size()
-    if not game.check_game_safe_for_automation()["safe"]:
-        # A failed listing can leave its modal open. The navigation helper
-        # verifies the manufacturing page before this normal exit proceeds.
-        from scripts.auto_trade import return_to_manufacturing
-        return_to_manufacturing()
+    if not game.ensure_manufacturing()['safe']:
+        return {'closed': False, 'reason': 'unsafe_not_in_lobby'}
     _, pid = win32process.GetWindowThreadProcessId(hwnd)
     process = psutil.Process(pid)
     assert_input_allowed()
     win32gui.PostMessage(hwnd, win32con.WM_CLOSE, 0, 0)
+    wait_seconds = 30
+    if round_runtime.current is not None and round_runtime.current.close_deadline is not None:
+        wait_seconds = max(0, min(30, round_runtime.current.close_deadline - time.monotonic()))
     try:
-        process.wait(timeout=30)
+        process.wait(timeout=wait_seconds)
     except psutil.TimeoutExpired as exc:
         raise RuntimeError("游戏未响应正常退出请求，仍在运行；请检查退出提示。未强制终止。") from exc
     return {"closed": True, "pid": pid}

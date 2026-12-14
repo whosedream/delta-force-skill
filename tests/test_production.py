@@ -1,3 +1,4 @@
+from tests.consensus_fixtures import VERIFIED_SAFE, TEST_UID
 import copy
 import io
 import json
@@ -231,11 +232,25 @@ class KkrbPlanTests(unittest.TestCase):
 
 
 class ProductionExecutionTests(unittest.TestCase):
+    def test_fresh_idle_station_skips_collection_but_still_produces(self):
+        with patch('scripts.window.get_window_info', return_value={'hwnd': 1}), \
+             patch.multiple(game,
+                check_game_safe_for_automation=Mock(return_value={'safe': True}),
+                ensure_manufacturing=Mock(return_value=VERIFIED_SAFE), _save_production_state=Mock(),
+                sync_overview_remaining_times=Mock(return_value={'idleStations': ['workbench']}),
+                collect_completed_stations=Mock(return_value={'collected': []}),
+                produce_station_items=Mock(return_value={'success': True}),
+                compute_next_action=Mock(return_value={})):
+            production.run_round({'selected': [{'station': 'workbench', 'itemName': 'A', 'economics': {}}]})
+            game.collect_completed_stations.assert_called_once_with(skip_stations=('workbench',))
+            self.assertEqual(game.produce_station_items.call_args.args[0], {'workbench': ['A']})
+
     def test_only_fresh_positive_countdowns_skip_collection_and_production(self):
         items = [{"station": station, "itemName": station, "economics": {}} for station in ("tech_center", "workbench")]
         with patch("scripts.window.get_window_info", return_value={"hwnd": 1}), \
              patch.multiple(game,
                 check_game_safe_for_automation=Mock(return_value={"safe": True}),
+                ensure_manufacturing=Mock(return_value=VERIFIED_SAFE), _save_production_state=Mock(),
                 sync_overview_remaining_times=Mock(return_value={"updatedStations": [
                     {"station": "tech_center", "remainingSeconds": 7200},
                     {"station": "workbench", "remainingSeconds": 0}]}),
@@ -259,6 +274,7 @@ class ProductionExecutionTests(unittest.TestCase):
         with patch("scripts.window.get_window_info", return_value={"hwnd": 1}):
             with patch.multiple(game,
                 check_game_safe_for_automation=Mock(return_value={"safe": True}),
+                ensure_manufacturing=Mock(return_value=VERIFIED_SAFE), _save_production_state=Mock(),
                 collect_completed_stations=Mock(return_value={"collected": ["workbench"]}),
                 produce_station_items=Mock(return_value={"success": True}),
                 sync_overview_remaining_times=Mock(return_value={"success": True}),

@@ -77,6 +77,8 @@ def get_physical_screen_size() -> Tuple[int, int]:
 
 
 def _send_mouse(flags: int, x: int = 0, y: int = 0) -> bool:
+    if flags not in (MOUSEEVENTF_LEFTUP, 0x0010):
+        assert_input_allowed()
     inputs = (INPUT * 1)()
     inputs[0].type = INPUT_MOUSE
     inputs[0].mi.dx = x
@@ -87,6 +89,7 @@ def _send_mouse(flags: int, x: int = 0, y: int = 0) -> bool:
 
 
 def _send_mouse_wheel(delta: int) -> bool:
+    assert_input_allowed()
     inputs = (INPUT * 1)()
     inputs[0].type = INPUT_MOUSE
     inputs[0].mi.mouseData = delta
@@ -213,10 +216,12 @@ def click_foreground_sendinput(x: int, y: int) -> bool:
 
 def click_background(hwnd: int, x: int, y: int) -> bool:
     """Click in background using PostMessage"""
+    assert_input_allowed()
     try:
         lparam = _make_lparam(x, y)
         win32gui.PostMessage(hwnd, win32con.WM_ACTIVATE, 1, 0)
         time.sleep(0.01)
+        assert_input_allowed()
         win32gui.PostMessage(hwnd, win32con.WM_LBUTTONDOWN, 1, lparam)
         time.sleep(0.1)
         win32gui.PostMessage(hwnd, win32con.WM_LBUTTONUP, 0, lparam)
@@ -313,6 +318,7 @@ def scroll(x: int, y: int, window_title: str, wheel_delta: int = -720, backgroun
 
 def right_click(x: int, y: int, window_title: Optional[str] = None, background: bool = False) -> bool:
     """Right click at coordinates"""
+    assert_input_allowed()
     print(f'[click] Right click: ({x}, {y})')
     
     if window_title:
