@@ -1,4 +1,4 @@
-param(
+﻿param(
     [ValidateSet('gui', 'launch', 'check', 'sale-preview', 'sale-test')]
     [string]$Action = 'gui',
     [string]$LogPath

@@ -1,4 +1,4 @@
-$ErrorActionPreference = 'Stop'
+﻿$ErrorActionPreference = 'Stop'
 Set-Location -LiteralPath $PSScriptRoot
 if (-not (Get-Command uv -ErrorAction SilentlyContinue)) {
     throw '请先安装 uv，再重新运行 setup.ps1。'
