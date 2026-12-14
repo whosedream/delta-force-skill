@@ -322,6 +322,47 @@ class VirtualGameE2ETests(unittest.TestCase):
         acct_stations = set(ledger["accounts"]["100000000001"]["stations"].keys())
         self.assertEqual(acct_stations, {"tech_center", "pharmacy_station", "armor_bench"})
 
+    def test_11_catalog_enriched_multimaterial_workbench_runs_in_standard_four_station_cycle(self):
+        from scripts import daily_strategy
+        recipes = [
+            _sample_recipes()[0],
+            VirtualRecipe(
+                station="workbench",
+                item_name="7.62x39mm PS",
+                output_quantity=180,
+                duration_seconds=27000,
+                tax_after_unit_price=360,
+                materials=[
+                    {"itemName": "角磨机", "count": 2, "perPrice": 4000},
+                    {"itemName": "燃油", "count": 1, "perPrice": 22000},
+                ],
+                missing_materials={"角磨机": 2, "燃油": 1},
+                fill_cost=30000,
+                page=0,
+            ),
+            _sample_recipes()[2],
+            _sample_recipes()[3],
+        ]
+        # Verify real daily_strategy.rank_plan prices the catalogCandidate from KKRB curve
+        prepared = make_prepared_market(recipes)
+        wb_item = next(i for i in prepared["plan"]["selected"] if i["station"] == "workbench")
+        wb_item["catalogCandidate"] = True
+        wb_item["feeRate"] = 0.13
+        wb_item["objectID"] = "37110300001"
+        prepared["curves"]["7.62x39mm PS"]["objectID"] = "37110300001"
+        ranked = daily_strategy.rank_plan(prepared["plan"], prepared["curves"])
+        prepared["plan"] = {**ranked, "plansByLevel": {"1": ranked, "2": ranked, "3": ranked}}
+
+        vg = VirtualGameBackend(initial_screen="overview", recipes=recipes)
+        result, ledger = self._run_daily(vg, recipes)
+        self.assertEqual(result["status"], "complete")
+        self.assertTrue(result["gameExit"]["closed"])
+        self.assertEqual(vg.total_fill_spent, 24000 + 30000 + 10000 + 30000)
+        wb_rec = ledger["accounts"]["100000000001"]["stations"]["workbench"]
+        self.assertEqual(wb_rec["itemName"], "7.62x39mm PS")
+        self.assertEqual(wb_rec["fullMaterialCost"], 30000)
+        self.assertEqual(len(wb_rec["costBasis"]["materials"]), 2)
+
 
 if __name__ == "__main__":
     unittest.main()

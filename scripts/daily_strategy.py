@@ -75,8 +75,23 @@ def rank_plan(plan, curves):
                 skipped.append({'station': original['station'], 'itemName': name, 'reason': 'history_unavailable'})
                 continue
             item = {k: v for k, v in original.items() if k != 'alternatives'}
-            economics = item['economics']
-            income = economics['expectedRevenue'] * min(1, curves[name]['median'] / item['marketUnitPrice'])
+            curve = curves[name]
+            economics = dict(item['economics'])
+            if item.get('catalogCandidate'):
+                if str(curve.get('objectID', '')) != str(item.get('objectID', '')):
+                    skipped.append({'station': item['station'], 'itemName': name, 'reason': 'catalog_object_id_mismatch'})
+                    continue
+                market_unit = float(curve['current'])
+                unit_rev = market_unit * (1 - float(item['feeRate']))
+                economics.update(
+                    source='market_api',
+                    unitExpectedRevenue=unit_rev,
+                    expectedRevenue=unit_rev * economics['outputQuantity'],
+                )
+                item['economics'] = economics
+                item['marketUnitPrice'] = market_unit
+                item['timestamp'] = curve['timestamp']
+            income = economics['expectedRevenue'] * min(1, curve['median'] / item['marketUnitPrice'])
             profit = income - economics['estimatedCost']
             if profit <= 0:
                 skipped.append({'station': item['station'], 'itemName': name, 'reason': 'nonpositive_recent_profit'})

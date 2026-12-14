@@ -16,6 +16,7 @@ from scripts.swat_product_strategy import fetch_swat_product_data
 
 ROOT = Path(__file__).resolve().parent
 API_BASE = "https://df-api.shallow.ink"
+_LAST_KKRB_FETCH = None
 PLACES = {
     "tech_center": "tech",
     "workbench": "workbench",
@@ -151,6 +152,8 @@ def build_kkrb_plan(settings):
         time.sleep(3)
     if not fetched["success"]:
         raise RuntimeError(f"kkrb 行情失败：{fetched['reason']} {fetched.get('error', fetched.get('message', ''))}")
+    global _LAST_KKRB_FETCH
+    _LAST_KKRB_FETCH = fetched
     now = datetime.now(timezone.utc)
     china_time = timezone(timedelta(hours=8))
     version = datetime.strptime(fetched["version"], "%Y%m%d%H%M").replace(tzinfo=china_time)
@@ -208,15 +211,61 @@ def build_kkrb_plan(settings):
             "selected": selected, "skipped": skipped}
 
 
-def build_multilevel_plan(settings):
+def _merge_workbench_candidates(plan, extra_candidates):
+    if not extra_candidates:
+        return plan
+    selected = list(plan['selected'])
+    skipped = list(plan['skipped'])
+    wb_index = next((idx for idx, item in enumerate(selected) if item['station'] == 'workbench'), None)
+    if wb_index is None:
+        selected.append({**extra_candidates[0], 'alternatives': extra_candidates[1:]})
+        skipped = [s for s in skipped if s.get('station') != 'workbench']
+    else:
+        existing = selected[wb_index]
+        seen = {existing['itemName'], *(alt['itemName'] for alt in existing.get('alternatives', []))}
+        added = [item for item in extra_candidates if item['itemName'] not in seen]
+        if added:
+            selected[wb_index] = {**existing, 'alternatives': [*existing.get('alternatives', []), *added]}
+    return {**plan, 'selected': selected, 'skipped': skipped}
+
+
+def _enrich_multilevel_workbench(plans, settings, *, catalog_rows=None, market=None):
+    wb_cap = settings.get('station_levels', {}).get('workbench', 0)
+    if settings.get('source') != 'kkrb' or wb_cap < 1:
+        return plans
+    from scripts import workbench_catalog
+    snapshot = market or _LAST_KKRB_FETCH
+    if not snapshot or not snapshot.get('success'):
+        return plans
+    if catalog_rows is None:
+        try:
+            catalog_rows = workbench_catalog.fetch_workbench_catalog_rows(max_level=wb_cap)
+        except (OSError, ValueError) as exc:
+            print(f"工作台配方目录读取失败，保留原 KKRB 候选：{exc}", flush=True)
+            return plans
+    enriched = {}
+    for level_str, level_plan in plans.items():
+        effective_level = min(wb_cap, int(level_str))
+        extra = workbench_catalog.enrich_workbench_candidates(
+            snapshot,
+            station_level=effective_level,
+            catalog_rows=catalog_rows,
+        )
+        enriched[level_str] = _merge_workbench_candidates(level_plan, extra)
+    return enriched
+
+
+def build_multilevel_plan(settings, *, catalog_rows=None):
     levels = settings['station_levels']
+    max_cap = max(levels.values())
     plans = {str(level): build_plan({**settings, 'station_levels': {
         station: min(configured, level) for station, configured in levels.items()}})
-        for level in range(1, max(levels.values()) + 1)}
+        for level in range(1, max_cap + 1)}
+    plans = _enrich_multilevel_workbench(plans, settings, catalog_rows=catalog_rows)
     # Levels above a configured cap still select only that cap's prepared recipes.
-    for level in range(max(levels.values()) + 1, 4):
-        plans[str(level)] = plans[str(max(levels.values()))]
-    return {**plans[str(max(levels.values()))], 'plansByLevel': plans}
+    for level in range(max_cap + 1, 4):
+        plans[str(level)] = plans[str(max_cap)]
+    return {**plans[str(max_cap)], 'plansByLevel': plans}
 
 
 def run_round(plan, *, retry_stations=None, result=None, workbench_preview=False, workbench_trial=False):

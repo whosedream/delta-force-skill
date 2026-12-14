@@ -170,3 +170,136 @@ class WorkbenchCatalogTests(unittest.TestCase):
                 self.assertEqual(game.click_fill_confirm.call_count, int(allow))
                 self.assertEqual(session.data['spent'], 100 if allow else 0)
                 self.assertEqual(len(session.data['purchases']), int(allow))
+
+    def test_multilevel_multimaterial_catalog_and_rank_plan_integration(self):
+        from scripts import daily_strategy
+        rows = [
+            dict(
+                place='workbench', requiredLevel=1, isSpecialOpsVisible=True,
+                output=dict(name='双料穿甲弹', objectId='101', currentPrice=500), perCount=100,
+                materialsCount=2,
+                materials=[
+                    dict(name='角磨机', objectId='201', requiredCount=2),
+                    dict(name='燃油', objectId='202', requiredCount=1),
+                ],
+                durationsByLevel={'1': {'duration_seconds': 27000}, '2': {'duration_seconds': 18000}, '3': {'duration_seconds': 18000}},
+                feeRate=0.13,
+            ),
+            dict(
+                place='workbench', requiredLevel=2, isSpecialOpsVisible=True,
+                output=dict(name='二级高爆弹', objectId='102', currentPrice=800), perCount=100,
+                materialsCount=2,
+                materials=[
+                    dict(name='角磨机', objectId='201', requiredCount=1),
+                    dict(name='缺失材料', objectId='999', requiredCount=1),
+                ],
+                durationsByLevel={'1': {'duration_seconds': 36000}, '2': {'duration_seconds': 24000}, '3': {'duration_seconds': 18000}},
+                feeRate=0.13,
+            ),
+            dict(
+                place='workbench', requiredLevel=1, isSpecialOpsVisible=True,
+                output=dict(name='兑换配方', objectId='103', currentPrice=900), perCount=100,
+                materialsCount=1,
+                materials=[dict(name='军需处兑换券', objectId='203', requiredCount=1)],
+                durationsByLevel={'1': {'duration_seconds': 18000}, '2': {'duration_seconds': 18000}, '3': {'duration_seconds': 18000}},
+                feeRate=0.13,
+            ),
+        ]
+        market = dict(
+            success=True,
+            version=self.now.strftime('%Y%m%d%H%M'),
+            products=[dict(totalMaterialLists=[
+                dict(itemName='角磨机', itemID=201, perPrice=4000),
+                dict(itemName='燃油', itemID=202, perPrice=20000),
+                dict(itemName='军需处兑换券', itemID=203, perPrice=1000),
+            ])],
+        )
+        lv1 = catalog.enrich_workbench_candidates(market, station_level=1, catalog_rows=rows, now=self.now)
+        lv2 = catalog.enrich_workbench_candidates(market, station_level=2, catalog_rows=rows, now=self.now)
+        self.assertEqual([c['itemName'] for c in lv1], ['双料穿甲弹'])
+        self.assertEqual(lv1[0]['economics']['estimatedCost'], 28000)
+        self.assertEqual(lv1[0]['economics']['durationSeconds'], 27000)
+        self.assertEqual(lv2[0]['economics']['durationSeconds'], 18000)
+
+        # rank_plan verifies objectID against KKRB curve and computes conservative hourly profit.
+        plan = {'selected': lv1, 'skipped': []}
+        bad_curves = {'双料穿甲弹': {'objectID': '999', 'current': 500, 'median': 500, 'timestamp': self.now.isoformat()}}
+        rejected = daily_strategy.rank_plan(plan, bad_curves)
+        self.assertEqual(rejected['selected'], [])
+        self.assertEqual(rejected['skipped'][-1]['reason'], 'catalog_object_id_mismatch')
+
+        good_curves = {'双料穿甲弹': {'objectID': '101', 'current': 500, 'median': 450, 'timestamp': self.now.isoformat()}}
+        ranked = daily_strategy.rank_plan(plan, good_curves)
+        self.assertEqual(len(ranked['selected']), 1)
+        picked = ranked['selected'][0]
+        self.assertAlmostEqual(picked['economics']['expectedRevenue'], 43500.0)
+        self.assertAlmostEqual(picked['conservativeRevenue'], 39150.0)
+        self.assertGreater(picked['conservativeHourProfit'], 0)
+
+    def test_proportional_roi_detail_and_multimaterial_check_fill_at_2560x1440(self):
+        item = {
+            'itemName': '双料穿甲弹',
+            'materials': [
+                {'itemName': '角磨机', 'count': 2, 'perPrice': 4000},
+                {'itemName': '燃油', 'count': 1, 'perPrice': 20000},
+            ],
+            'economics': {'outputQuantity': 100, 'durationSeconds': 18000, 'estimatedCost': 28000},
+            'validUntil': (self.now + timedelta(hours=1)).isoformat(),
+        }
+        sx, sy = 2560 / 1920, 1440 / 1080
+        uid = '123456789012'
+        words = [
+            {'text': 'CN UID:' + uid, 'box': {'x': int(150 * sx), 'y': int(14 * sy)}},
+            {'text': '双料穿甲弹 * 100', 'box': {'x': int(833 * sx), 'y': int(178 * sy)}},
+            {'text': '材料', 'box': {'x': int(630 * sx), 'y': int(880 * sy)}},
+            {'text': '05:00:00', 'box': {'x': int(1680 * sx), 'y': int(895 * sy)}},
+            {'text': '参考价格税后价', 'box': {'x': int(720 * sx), 'y': int(264 * sy)}},
+            {'text': '435', 'box': {'x': int(940 * sx), 'y': int(264 * sy)}},
+        ]
+        self.assertEqual(catalog.check_detail(words, uid, item, image_size=(2560, 1440)), 435)
+
+        cw, ch = int(2560 * 0.50), int(1440 * 0.42)
+        csx, csy = cw / 960, ch / 454
+        fill_words = [
+            {'text': '角磨机x2', 'box': {'x': int(80 * csx), 'y': int(110 * csy)}},
+            {'text': '交易行', 'box': {'x': int(80 * csx), 'y': int(145 * csy)}},
+            {'text': '8,000', 'box': {'x': int(860 * csx), 'y': int(125 * csy)}},
+            {'text': '燃油', 'box': {'x': int(80 * csx), 'y': int(220 * csy)}},
+            {'text': '军需处', 'box': {'x': int(80 * csx), 'y': int(255 * csy)}},
+            {'text': '20,000', 'box': {'x': int(860 * csx), 'y': int(235 * csy)}},
+        ]
+        catalog.check_fill(fill_words, item, 28000, crop_size=(cw, ch))
+        with patch.dict(fill_words[4], {'text': '前去兑换'}), self.assertRaises(ValueError):
+            catalog.check_fill(fill_words, item, 28000, crop_size=(cw, ch))
+
+    def test_build_multilevel_plan_enriches_workbench_and_fails_soft_on_catalog_error(self):
+        market = dict(
+            success=True,
+            version=self.now.strftime('%Y%m%d%H%M'),
+            products=[dict(totalMaterialLists=[dict(itemName='燃油', itemID=202, perPrice=20000)])],
+        )
+        rows = [dict(
+            place='workbench', requiredLevel=1, isSpecialOpsVisible=True,
+            output=dict(name='目录新配方', objectId='501', currentPrice=500), perCount=100,
+            materialsCount=1, materials=[dict(name='燃油', objectId='202', requiredCount=1)],
+            durationsByLevel={'1': {'duration_seconds': 27000}, '2': {'duration_seconds': 18000}, '3': {'duration_seconds': 18000}},
+            feeRate=0.13,
+        )]
+        settings = {
+            'source': 'kkrb', 'metric': 'hour', 'max_price_age_minutes': 120,
+            'station_levels': {'tech_center': 1, 'workbench': 2, 'pharmacy_station': 1, 'armor_bench': 1},
+        }
+        base_plan = {'selected': [], 'skipped': [{'station': 'workbench', 'reason': 'none'}], 'sourceVersion': market['version']}
+        with patch.object(production, 'build_plan', return_value=base_plan), \
+             patch.object(production, '_LAST_KKRB_FETCH', market):
+            enriched = production.build_multilevel_plan(settings, catalog_rows=rows)
+        self.assertEqual([i['itemName'] for i in enriched['plansByLevel']['1']['selected']], ['目录新配方'])
+        self.assertEqual(enriched['plansByLevel']['1']['selected'][0]['economics']['durationSeconds'], 27000)
+        self.assertEqual(enriched['plansByLevel']['2']['selected'][0]['economics']['durationSeconds'], 18000)
+
+        # Network outage on Yunmaku must NEVER crash build_multilevel_plan.
+        with patch.object(production, 'build_plan', return_value=base_plan), \
+             patch.object(production, '_LAST_KKRB_FETCH', market), \
+             patch.object(catalog, 'fetch_workbench_catalog_rows', side_effect=OSError('network down')):
+            fallback = production.build_multilevel_plan(settings)
+        self.assertEqual(fallback['plansByLevel']['1']['selected'], [])

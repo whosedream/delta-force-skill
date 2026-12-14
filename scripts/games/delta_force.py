@@ -2850,7 +2850,11 @@ def prepare_materials_if_needed(
     if recipe_materials is not None:
         if pilot:
             from scripts.workbench_catalog import check_fill
-            check_fill(material_ocr['items'], pilot, estimated_cost)
+            crop_size = (
+                int(material_image.width * 0.80) - int(material_image.width * 0.30),
+                int(material_image.height * 0.64) - int(material_image.height * 0.22),
+            )
+            check_fill(material_ocr['items'], pilot, estimated_cost, crop_size=crop_size)
         shortages = parse_fill_rows(material_ocr['items'], recipe_materials, estimated_cost,
                                     int(material_image.width * .80) - int(material_image.width * .30))
         complete_cost = full_cost(recipe_materials, shortages, estimated_cost)
@@ -2887,7 +2891,14 @@ def prepare_materials_if_needed(
             raise ValueError('补料报价发生变化，本次不付款')
         if pilot:
             final_image = _load_screenshot(final_cost['screenshotPath'])
-            check_fill(read_rapidocr_items(final_image.crop((576, 237, 1536, 691)))['items'], pilot, estimated_cost)
+            fx0, fy0 = int(final_image.width * 0.30), int(final_image.height * 0.22)
+            fx1, fy1 = int(final_image.width * 0.80), int(final_image.height * 0.64)
+            check_fill(
+                read_rapidocr_items(final_image.crop((fx0, fy0, fx1, fy1)))['items'],
+                pilot,
+                estimated_cost,
+                crop_size=(fx1 - fx0, fy1 - fy0),
+            )
             steps.append(final_cost)
         round_runtime.current.reserve_purchase(item_name, estimated_cost)
     confirm_click = click_fill_confirm(background=background)
@@ -4816,7 +4827,7 @@ def workbench_detail(image, uid, item, evidence):
         raise UnsafeNavigation('workbench_size_unverified')
     words = read_rapidocr_items(image)['items']
     evidence['words'] = words
-    unit = check_detail(words, uid, item)
+    unit = check_detail(words, uid, item, image_size=image.size)
     # One visible slot, followed by three empty spaces. Verify the red shortage independently.
     borders = [np.asarray(image.crop((x, 911, x+65, 912))).mean() for x in (614, 694, 774, 854)]
     slot = image.crop((610, 905, 687, 984))

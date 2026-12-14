@@ -100,7 +100,7 @@ def main() -> None:
 
     # L2a: Stateful Virtual Game E2E
     results.append(_run_stage(
-        "L2a Virtual-Game E2E (10 flows)",
+        "L2a Virtual-Game E2E",
         [py, "-X", "utf8", "-m", "unittest", "tests.test_virtual_game_e2e"],
     ))
 

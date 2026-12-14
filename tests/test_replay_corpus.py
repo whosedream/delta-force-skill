@@ -37,6 +37,7 @@ EXPECTED_SESSIONS = {
     "20261214_215641_455600": ("20261214_215924_715513.json", 21),
     "20261214_220527_911826": ("20261214_220650_396864.json", 6),
     "20261215_003352_192586": ("20261215_003418_888307.json", 15),
+    "20261215_004531_254553": ("20261215_004817_287666.json", 30),
 }
 
 
@@ -65,7 +66,7 @@ class ReplayCorpusTests(unittest.TestCase):
             self.assertEqual(len(self.sessions[name]), expected_count)
 
         total_frames = sum(len(self.sessions[k]) for k in EXPECTED_SESSIONS)
-        self.assertEqual(total_frames, 336)
+        self.assertEqual(total_frames, 366)
 
         from types import SimpleNamespace
         seen_cnuids = set()
@@ -366,6 +367,51 @@ class ReplayCorpusTests(unittest.TestCase):
             words = game.read_rapidocr_items(crop)["items"]
             # Real frame has 燃油 + 军需处 + 22,975 -> must pass check_fill without error.
             workbench_catalog.check_fill(words, candidate, cost["value"])
+
+    def test_10_session_101_workbench_trial_promotion_fill_and_countdown_sync(self):
+        from datetime import timedelta
+        from scripts import rapidocr_reader, workbench_catalog
+        from scripts.price_trends import CHINA
+
+        daily = _load_daily("20261215_004817_287666.json")
+        frames = self.sessions["20261215_004531_254553"]
+        self.assertEqual(len(frames), 30)
+
+        # Frame 04: promotion popup -> Tier 1 space dismiss.
+        promo_frame = frames[4]
+        (w, h), promo_ocr = self.cache.read_file_items(promo_frame, live_ocr=self.live_ocr, allow_fill=True)
+        from types import SimpleNamespace
+        dismiss = game._detect_structural_popup_dismiss(SimpleNamespace(width=w, height=h), promo_ocr["items"])
+        self.assertIsNotNone(dismiss)
+        self.assertEqual(dismiss["action"], "space")
+        self.assertEqual(dismiss["reason"], "promotion_dismissed")
+
+        # Frame 20: real fill-confirm popup passes check_fill + Frame 29: final overview shows workbench 07:29:52.
+        candidate = {
+            **daily["workbenchTrial"]["candidate"],
+            "validUntil": (datetime.now(CHINA) + timedelta(hours=1)).isoformat(),
+        }
+        rb = self._replay([frames[20], frames[28], frames[29]])
+        with use_backend(rb):
+            img_fill = game._load_screenshot(str(frames[20]))
+            cost = rapidocr_reader.read_rapidocr_value(img_fill, game.GAME_ID, "fill_confirm_cost")
+            self.assertEqual(cost["value"], 22975.0)
+            crop = img_fill.crop((int(img_fill.width * 0.30), int(img_fill.height * 0.22),
+                                  int(img_fill.width * 0.80), int(img_fill.height * 0.64)))
+            workbench_catalog.check_fill(game.read_rapidocr_items(crop)["items"], candidate, cost["value"])
+
+            ov28 = game.check_teqinchu_overview(str(frames[28]))
+            self.assertTrue(ov28["success"])
+            self.assertEqual(ov28["cnuid"], daily["cnuid"])
+            rem28 = game.read_teqinchu_overview_remaining_times(screenshot_path=str(frames[28]), ocr=ov28["ocr"])
+            self.assertEqual(rem28["stations"]["workbench"]["text"], "07:29:52")
+            self.assertEqual(rem28["stations"]["workbench"]["remainingSeconds"], 26992)
+
+            ov29 = game.check_teqinchu_overview(str(frames[29]))
+            self.assertTrue(ov29["success"])
+            rem29 = game.read_teqinchu_overview_remaining_times(screenshot_path=str(frames[29]), ocr=ov29["ocr"])
+            self.assertEqual(rem29["stations"]["workbench"]["text"], "07:29:50")
+            self.assertEqual(rem29["stations"]["workbench"]["remainingSeconds"], 26990)
 
 
 if __name__ == "__main__":
