@@ -2,11 +2,16 @@
 
 import ctypes
 from ctypes import wintypes as w
+from datetime import datetime
+import math
 import threading
 import time
 
+import psutil
 import win32api
 import win32con
+import win32gui
+import win32process
 import win32service
 import win32ts
 import pywintypes
@@ -14,6 +19,17 @@ import pywintypes
 from scripts.operation_control import require_permission
 
 INPUT_TAG = 0x44465341
+LLKHF_INJECTED = 0x10
+LLKHF_LOWER_IL_INJECTED = 0x02
+LLMHF_INJECTED = 0x01
+LLMHF_LOWER_IL_INJECTED = 0x02
+_MOUSE_BUTTON_MESSAGES = {
+    0x0201, 0x0202,  # WM_LBUTTONDOWN / UP
+    0x0204, 0x0205,  # WM_RBUTTONDOWN / UP
+    0x0207, 0x0208,  # WM_MBUTTONDOWN / UP
+    0x020B, 0x020C,  # WM_XBUTTONDOWN / UP
+}
+_MOUSE_WHEEL_MESSAGES = {0x020A, 0x020E}  # WM_MOUSEWHEEL / WM_MOUSEHWHEEL
 _monitor = None
 user32 = ctypes.WinDLL('user32', use_last_error=True)
 HOOKPROC = ctypes.WINFUNCTYPE(ctypes.c_ssize_t, ctypes.c_int, w.WPARAM, w.LPARAM)
@@ -71,6 +87,49 @@ def assert_input_allowed():
         _monitor.require_idle()
 
 
+def _classify_input_source(kind, message):
+    if kind == 'keyboard':
+        return 'keyboard'
+    if kind == 'mouse':
+        if message == 0x0200:
+            return 'mouse_move'
+        if message in _MOUSE_BUTTON_MESSAGES:
+            return 'mouse_button'
+        if message in _MOUSE_WHEEL_MESSAGES:
+            return 'mouse_wheel'
+        return 'mouse_other'
+    return 'unknown'
+
+
+def _process_name_for_hwnd(hwnd):
+    if not hwnd:
+        return None
+    try:
+        _, pid = win32process.GetWindowThreadProcessId(hwnd)
+        if not pid:
+            return None
+        return psutil.Process(pid).name()
+    except Exception:
+        return None
+
+
+def format_takeover_event(event):
+    if not event:
+        return ''
+    parts = [f"source={event.get('source', 'unknown')}"]
+    if event.get('injected') is not None:
+        parts.append(f"injected={event['injected']}")
+    delta = event.get('deltaPx')
+    if isinstance(delta, dict):
+        parts.append(f"delta=({delta.get('dx')},{delta.get('dy')},d={delta.get('dist')})")
+    if event.get('extraHex') not in (None, '0x0'):
+        parts.append(f"extra={event['extraHex']}")
+    proc = event.get('targetProcess') or event.get('foregroundProcess')
+    if proc:
+        parts.append(f"proc={proc}")
+    return ' '.join(parts)
+
+
 class ActivityMonitor:
     session_is_available = staticmethod(session_available)
 
@@ -86,18 +145,32 @@ class ActivityMonitor:
         self.ready = threading.Event()
         self.error = None
         self.was_unavailable = False
+        self._last_mouse_point = None
+        self.last_external_event = None
         self.thread = threading.Thread(target=self._listen, daemon=True)
 
-    def observe(self, extra, *, own_control=False):
+    def observe(self, extra, *, own_control=False, event_meta=None):
         # Other software/remote-control input also counts as device use.
         if extra != INPUT_TAG:
             self.last_activity = time.monotonic()
-            if not own_control and self.on_external_input is not None:
-                self.on_external_input()
+            if not own_control:
+                if event_meta is not None:
+                    self.last_external_event = event_meta
+                if self.on_external_input is not None:
+                    self.on_external_input()
 
-    def observe_event(self, extra, point):
+    def observe_event(self, extra, point, *, kind=None, message=None, flags=None):
         if extra == INPUT_TAG:
+            if point is not None:
+                self._last_mouse_point = point
             return
+        delta_px = None
+        if point is not None:
+            if self._last_mouse_point is not None:
+                dx = int(point[0]) - int(self._last_mouse_point[0])
+                dy = int(point[1]) - int(self._last_mouse_point[1])
+                delta_px = {'dx': dx, 'dy': dy, 'dist': round(math.hypot(dx, dy), 1)}
+            self._last_mouse_point = point
         try:
             own = bool(self.is_own_input and self.is_own_input(point))
         except (OSError, pywintypes.error) as exc:
@@ -105,7 +178,43 @@ class ActivityMonitor:
             if self.on_external_input is not None:
                 self.on_external_input()
             return  # The UI and require_idle surface the recorded listener error.
-        self.observe(extra, own_control=own)
+        event_meta = None
+        if not own and kind is not None:
+            injected_mask = LLKHF_INJECTED if kind == 'keyboard' else LLMHF_INJECTED
+            lower_il_mask = LLKHF_LOWER_IL_INJECTED if kind == 'keyboard' else LLMHF_LOWER_IL_INJECTED
+            raw_flags = int(flags or 0)
+            # Never store key codes, scan codes, or window titles.
+            event_meta = {
+                'at': datetime.now().isoformat(timespec='milliseconds'),
+                'source': _classify_input_source(kind, message),
+                'msgHex': hex(int(message)) if message is not None else None,
+                'injected': bool(raw_flags & injected_mask) if flags is not None else None,
+                'lowerIlInjected': bool(raw_flags & lower_il_mask) if flags is not None else None,
+                'extraHex': hex(int(extra)),
+                'point': [int(point[0]), int(point[1])] if point is not None else None,
+                'deltaPx': delta_px,
+            }
+        self.observe(extra, own_control=own, event_meta=event_meta)
+
+    def describe_last_external_event(self):
+        """Enrich the most recent external event with process basenames outside the hook."""
+        if not self.last_external_event:
+            return None
+        snapshot = dict(self.last_external_event)
+        try:
+            fg_hwnd = win32gui.GetForegroundWindow()
+        except Exception:
+            fg_hwnd = 0
+        point = snapshot.get('point')
+        target_hwnd = fg_hwnd
+        if point is not None:
+            try:
+                target_hwnd = win32gui.WindowFromPoint((int(point[0]), int(point[1]))) or fg_hwnd
+            except Exception:
+                target_hwnd = fg_hwnd
+        snapshot['foregroundProcess'] = _process_name_for_hwnd(fg_hwnd)
+        snapshot['targetProcess'] = _process_name_for_hwnd(target_hwnd)
+        return snapshot
 
     def require_idle(self):
         if self.error is not None:
@@ -126,13 +235,15 @@ class ActivityMonitor:
             @HOOKPROC
             def keyboard(code, message, pointer):
                 if code >= 0:
-                    self.observe_event(ctypes.cast(pointer, ctypes.POINTER(KEY_EVENT)).contents.extra, None)
+                    event = ctypes.cast(pointer, ctypes.POINTER(KEY_EVENT)).contents
+                    self.observe_event(event.extra, None, kind='keyboard', message=message, flags=event.flags)
                 return user32.CallNextHookEx(None, code, message, pointer)
             @HOOKPROC
             def mouse(code, message, pointer):
                 if code >= 0:
                     event = ctypes.cast(pointer, ctypes.POINTER(MOUSE_EVENT)).contents
-                    self.observe_event(event.extra, (event.point.x, event.point.y))
+                    self.observe_event(event.extra, (event.point.x, event.point.y),
+                                       kind='mouse', message=message, flags=event.flags)
                 return user32.CallNextHookEx(None, code, message, pointer)
             for kind, callback in ((13, keyboard), (14, mouse)):
                 handle = user32.SetWindowsHookExW(kind, callback, win32api.GetModuleHandle(None), 0)

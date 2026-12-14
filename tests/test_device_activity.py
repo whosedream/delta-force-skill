@@ -167,5 +167,70 @@ class ExitTests(unittest.TestCase):
             process.kill.assert_not_called()
 
 
+class TakeoverDiagnosticTests(unittest.TestCase):
+    def test_mouse_move_records_delta_and_injection_flag_without_key_contents(self):
+        triggered = []
+        monitor = activity.ActivityMonitor(5, on_external_input=lambda: triggered.append(True))
+        # Own mouse move updates baseline position without recording external event.
+        monitor.observe_event(activity.INPUT_TAG, (100, 200), kind='mouse', message=0x0200, flags=activity.LLMHF_INJECTED)
+        self.assertIsNone(monitor.last_external_event)
+        self.assertEqual(triggered, [])
+
+        # External injected 0px mouse move (e.g. game engine cursor warp) records full diagnostics.
+        monitor.observe_event(0, (101, 200), kind='mouse', message=0x0200, flags=activity.LLMHF_INJECTED)
+        self.assertEqual(len(triggered), 1)
+        event = monitor.last_external_event
+        self.assertEqual(event['source'], 'mouse_move')
+        self.assertTrue(event['injected'])
+        self.assertEqual(event['deltaPx'], {'dx': 1, 'dy': 0, 'dist': 1.0})
+        self.assertEqual(event['extraHex'], '0x0')
+        self.assertEqual(event['point'], [101, 200])
+
+    def test_keyboard_diagnostics_never_retain_vk_or_scan_codes(self):
+        monitor = activity.ActivityMonitor(5)
+        monitor.observe_event(0, None, kind='keyboard', message=0x0100, flags=0)
+        event = monitor.last_external_event
+        self.assertEqual(event['source'], 'keyboard')
+        self.assertFalse(event['injected'])
+        self.assertIsNone(event['point'])
+        for forbidden in ('vk', 'scan', 'key', 'char', 'text', 'title'):
+            self.assertNotIn(forbidden, event)
+
+    def test_describe_event_enriches_process_name_and_control_panel_logs_jsonl(self):
+        import json
+        from types import SimpleNamespace
+        from control_panel import ControlPanel
+
+        monitor = activity.ActivityMonitor(5)
+        monitor.observe_event(0, (500, 400), kind='mouse', message=0x0201, flags=0)
+        with patch.object(activity.win32gui, 'GetForegroundWindow', return_value=11), \
+             patch.object(activity.win32gui, 'WindowFromPoint', return_value=22), \
+             patch.object(activity, '_process_name_for_hwnd', side_effect=['DeltaForceClient.exe', 'explorer.exe']):
+            described = monitor.describe_last_external_event()
+        self.assertEqual(described['source'], 'mouse_button')
+        self.assertEqual(described['foregroundProcess'], 'DeltaForceClient.exe')
+        self.assertEqual(described['targetProcess'], 'explorer.exe')
+        formatted = activity.format_takeover_event(described)
+        self.assertIn('source=mouse_button', formatted)
+        self.assertIn('proc=explorer.exe', formatted)
+
+        with tempfile.TemporaryDirectory() as folder, patch('control_panel.ROOT', Path(folder)):
+            panel = SimpleNamespace(
+                e2e_test=False,
+                verify_at=[1],
+                pending_checks=[1],
+                permission=Mock(automatic=True),
+                monitor=Mock(describe_last_external_event=Mock(return_value=described)),
+            )
+            ControlPanel.on_external_input(panel)
+            panel.permission.pause.assert_called_once()
+            self.assertIn('source=mouse_button', panel.permission.pause.call_args.args[0])
+            self.assertEqual(panel.pending_checks, [])
+            jsonl = Path(folder) / 'logs' / 'control' / 'takeover-events.jsonl'
+            rows = [json.loads(line) for line in jsonl.read_text(encoding='utf-8').splitlines()]
+            self.assertEqual(len(rows), 1)
+            self.assertEqual(rows[0]['targetProcess'], 'explorer.exe')
+
+
 if __name__ == '__main__':
     unittest.main()

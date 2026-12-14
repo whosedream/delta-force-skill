@@ -15,7 +15,7 @@ from tkinter import filedialog, messagebox, scrolledtext, ttk
 
 from scripts.config import load_config, save_config
 from scripts.desktop_runtime import DEFAULTS, validate_paths
-from scripts.device_activity import ActivityMonitor
+from scripts.device_activity import ActivityMonitor, format_takeover_event
 from scripts.operation_control import RunControl, PanelAlreadyRunning, WorkMode, require_permission
 from scripts.tray import TrayIcon
 import win32gui
@@ -416,7 +416,21 @@ class ControlPanel(tk.Tk):
 
     def on_external_input(self):
         if self.permission.automatic and not self.e2e_test:
-            self.permission.pause('检测到你接手电脑；需要手动恢复')
+            monitor = getattr(self, 'monitor', None)
+            detail = (monitor.describe_last_external_event()
+                      if monitor is not None and hasattr(monitor, 'describe_last_external_event') else None)
+            detail = detail if isinstance(detail, dict) else None
+            summary = format_takeover_event(detail)
+            reason = f'检测到你接手电脑；需要手动恢复（{summary}）' if summary else '检测到你接手电脑；需要手动恢复'
+            self.permission.pause(reason)
+            if detail:
+                try:
+                    logs = ROOT / 'logs' / 'control'
+                    logs.mkdir(parents=True, exist_ok=True)
+                    with (logs / 'takeover-events.jsonl').open('a', encoding='utf-8') as log:
+                        log.write(json.dumps(detail, ensure_ascii=False) + '\n')
+                except OSError:
+                    pass
             if self.verify_at:
                 self.pending_checks.clear()
 
