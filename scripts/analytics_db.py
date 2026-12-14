@@ -1,3 +1,4 @@
+from contextlib import contextmanager
 import json
 import sqlite3
 from datetime import datetime
@@ -9,38 +10,43 @@ ROOT_DIR = Path(__file__).resolve().parent.parent
 DB_PATH = ROOT_DIR / "logs" / "analytics.sqlite3"
 
 
-def _connect() -> sqlite3.Connection:
+@contextmanager
+def _connect():
     DB_PATH.parent.mkdir(parents=True, exist_ok=True)
     connection = sqlite3.connect(DB_PATH)
     connection.row_factory = sqlite3.Row
-    connection.execute(
-        """
-        CREATE TABLE IF NOT EXISTS event_log (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            occurred_at TEXT NOT NULL,
-            event_type TEXT NOT NULL,
-            success INTEGER NOT NULL,
-            game TEXT,
-            station_name TEXT,
-            department_name TEXT,
-            item_name TEXT,
-            quantity INTEGER,
-            total_cost REAL,
-            unit_expected_revenue REAL,
-            expected_revenue REAL,
-            expected_profit REAL,
-            currency TEXT,
-            metadata_json TEXT
+    try:
+        connection.execute(
+            """
+            CREATE TABLE IF NOT EXISTS event_log (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                occurred_at TEXT NOT NULL,
+                event_type TEXT NOT NULL,
+                success INTEGER NOT NULL,
+                game TEXT,
+                station_name TEXT,
+                department_name TEXT,
+                item_name TEXT,
+                quantity INTEGER,
+                total_cost REAL,
+                unit_expected_revenue REAL,
+                expected_revenue REAL,
+                expected_profit REAL,
+                currency TEXT,
+                metadata_json TEXT
+            )
+            """
         )
-        """
-    )
-    connection.execute(
-        "CREATE INDEX IF NOT EXISTS idx_event_log_occurred_at ON event_log(occurred_at)"
-    )
-    connection.execute(
-        "CREATE INDEX IF NOT EXISTS idx_event_log_type ON event_log(event_type)"
-    )
-    return connection
+        connection.execute(
+            "CREATE INDEX IF NOT EXISTS idx_event_log_occurred_at ON event_log(occurred_at)"
+        )
+        connection.execute(
+            "CREATE INDEX IF NOT EXISTS idx_event_log_type ON event_log(event_type)"
+        )
+        with connection:
+            yield connection
+    finally:
+        connection.close()
 
 
 def _insert_event(
