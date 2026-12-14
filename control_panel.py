@@ -470,7 +470,10 @@ if __name__ == "__main__":
     pilot = parser.add_mutually_exclusive_group()
     pilot.add_argument('--workbench-preview', action='store_true', help='单次预约只核对工作台详情')
     pilot.add_argument('--workbench-trial', help='按已核实预览记录文件名单独试产工作台')
+    parser.add_argument('--ocr-provider', choices=('cpu', 'dml'), help='显式指定 RapidOCR 后端并透传给工作子进程')
     args = parser.parse_args()
+    if args.ocr_provider:
+        os.environ['DELTA_OCR_PROVIDER'] = args.ocr_provider
     if (args.workbench_preview or args.workbench_trial) and (not args.reserve or len(args.verify_at or []) != 1):
         parser.error('工作台预览仅适用于单次预约')
     if args.reserve and (not args.verify_at or args.scheduled or args.login or args.minimized):
