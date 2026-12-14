@@ -30,6 +30,10 @@ def get_vk_code(key_name: str) -> Optional[int]:
 
 
 def key_down(key_name: str, hwnd: Optional[int] = None) -> bool:
+    from scripts.game_backend import current_backend
+    backend = current_backend()
+    if backend is not None:
+        return backend.key_down(key_name, hwnd=hwnd)
     assert_input_allowed()
     vk = get_vk_code(key_name)
     if vk is None:
@@ -43,6 +47,10 @@ def key_down(key_name: str, hwnd: Optional[int] = None) -> bool:
 
 
 def key_up(key_name: str, hwnd: Optional[int] = None) -> bool:
+    from scripts.game_backend import current_backend
+    backend = current_backend()
+    if backend is not None:
+        return backend.key_up(key_name, hwnd=hwnd)
     vk = get_vk_code(key_name)
     if vk is None:
         return False
@@ -54,6 +62,10 @@ def key_up(key_name: str, hwnd: Optional[int] = None) -> bool:
 
 
 def press_key(key_name: str, delay_ms: int = 100, hwnd: Optional[int] = None) -> bool:
+    from scripts.game_backend import current_backend
+    backend = current_backend()
+    if backend is not None:
+        return backend.press_key(key_name, delay_ms=delay_ms, hwnd=hwnd)
     if not key_down(key_name, hwnd):
         return False
     time.sleep(delay_ms / 1000.0)

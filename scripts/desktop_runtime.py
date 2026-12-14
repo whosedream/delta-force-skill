@@ -71,6 +71,10 @@ def check_environment():
 
 
 def check_game_size():
+    from scripts.game_backend import current_backend
+    backend = current_backend()
+    if backend is not None:
+        return backend.check_game_size()
     import win32api
     import win32con
     import win32gui
@@ -121,10 +125,17 @@ def ensure_game():
     if get_window_info(game.WINDOW_TITLE):
         print("游戏已运行，检查大厅状态。", flush=True)
     else:
-        hwnd = launcher_ui._find_visible_window_by_process_name(executable.name)
+        from scripts.game_backend import current_backend
+        _backend = current_backend()
+        hwnd = (_backend.find_launcher_window(executable.name)
+                if _backend is not None
+                else launcher_ui._find_visible_window_by_process_name(executable.name))
         if not hwnd:
             assert_input_allowed()
-            subprocess.Popen([str(executable)], cwd=str(executable.parent))
+            if _backend is not None:
+                _backend.launch_process(str(executable), str(executable.parent))
+            else:
+                subprocess.Popen([str(executable)], cwd=str(executable.parent))
             print("已打开启动器；等待开始游戏按钮。登录失效时请手动登录。", flush=True)
         else:
             print(f"使用现有启动器窗口 {hwnd}；恢复到前台后识别开始按钮。", flush=True)
@@ -168,7 +179,10 @@ def ensure_game():
         from scripts.round_runtime import require_transaction
         require_transaction()
         report_due = time.monotonic() >= next_report
-        if any(window["title"] == "安全功能提示" for window in launcher_ui._visible_windows()):
+        from scripts.game_backend import current_backend
+        _backend = current_backend()
+        _visible = _backend.visible_windows() if _backend is not None else launcher_ui._visible_windows()
+        if any(window["title"] == "安全功能提示" for window in _visible):
             raise RuntimeError("游戏出现安全功能提示，请手动查看并处理；自动操作已停止。")
         if get_window_info(game.WINDOW_TITLE):
             if window_seen_at is None:
@@ -258,9 +272,13 @@ def ensure_game():
         elif launch_click_attempts < 2 and (
             not launch_click_attempts or time.monotonic() - last_launch_click_at >= 20
         ):
-            hwnd = launcher_ui._find_visible_window_by_process_name(executable.name)
+            hwnd = (_backend.find_launcher_window(executable.name)
+                    if _backend is not None
+                    else launcher_ui._find_visible_window_by_process_name(executable.name))
             if hwnd:
-                image, _ = launcher_ui._capture_hwnd(hwnd)
+                image, _ = (_backend.capture_launcher_hwnd(hwnd)
+                            if _backend is not None
+                            else launcher_ui._capture_hwnd(hwnd))
                 if image is not None:
                     items = read_rapidocr_items(image)["items"]
                     texts = [item["text"] for item in items]
@@ -275,7 +293,10 @@ def ensure_game():
                     matches = [item for item in items if item["text"].strip() in ("开始游戏", "启动", "进入游戏")]
                     if len(matches) == 1:
                         box = matches[0]["box"]
-                        if not launcher_ui._click_hwnd_client(hwnd, int(box["x"]), int(box["y"])):
+                        clicked = (_backend.click_launcher_client(hwnd, int(box["x"]), int(box["y"]))
+                                   if _backend is not None
+                                   else launcher_ui._click_hwnd_client(hwnd, int(box["x"]), int(box["y"])))
+                        if not clicked:
                             raise RuntimeError("无法点击启动按钮，请检查启动器和脚本权限。")
                         launch_clicked = True
                         launch_click_attempts += 1
@@ -285,7 +306,10 @@ def ensure_game():
                         entries = [item for item in items if item["text"].strip() == "三角洲行动"]
                         if len(entries) == 1:
                             box = entries[0]["box"]
-                            if not launcher_ui._click_hwnd_client(hwnd, int(box["x"]), int(box["y"])):
+                            clicked = (_backend.click_launcher_client(hwnd, int(box["x"]), int(box["y"]))
+                                       if _backend is not None
+                                       else launcher_ui._click_hwnd_client(hwnd, int(box["x"]), int(box["y"])))
+                            if not clicked:
                                 raise RuntimeError("无法打开 WeGame 中的三角洲页面。")
                             entry_clicked = True
         time.sleep(3)
@@ -311,6 +335,10 @@ def close_game():
     check_game_size()
     if not game.ensure_manufacturing()['safe']:
         return {'closed': False, 'reason': 'unsafe_not_in_lobby'}
+    from scripts.game_backend import current_backend
+    backend = current_backend()
+    if backend is not None:
+        return backend.post_wm_close(hwnd)
     _, pid = win32process.GetWindowThreadProcessId(hwnd)
     process = psutil.Process(pid)
     assert_input_allowed()

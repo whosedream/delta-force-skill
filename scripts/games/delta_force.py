@@ -110,6 +110,10 @@ def _result(action: str, **kwargs) -> Dict:
 
 
 def _load_screenshot(path: str) -> Image.Image:
+    from scripts.game_backend import current_backend
+    backend = current_backend()
+    if backend is not None:
+        return backend.load_screenshot(path)
     return Image.open(ROOT_DIR / path).convert("RGB")
 
 

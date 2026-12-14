@@ -231,6 +231,10 @@ def click_background(hwnd: int, x: int, y: int) -> bool:
 
 
 def click(x: int, y: int, window_title: str, background: bool = False) -> bool:
+    from scripts.game_backend import current_backend
+    backend = current_backend()
+    if backend is not None:
+        return backend.click(x, y, window_title, background=background)
     """
     Unified click interface using DPI-aware coordinates.
     
@@ -278,6 +282,10 @@ def click(x: int, y: int, window_title: str, background: bool = False) -> bool:
 
 
 def scroll(x: int, y: int, window_title: str, wheel_delta: int = -720, background: bool = False) -> bool:
+    from scripts.game_backend import current_backend
+    backend = current_backend()
+    if backend is not None:
+        return backend.scroll(x, y, window_title, wheel_delta=wheel_delta, background=background)
     """Scroll at a client coordinate. Negative delta scrolls down."""
     assert_input_allowed()
     hwnd = get_window_handle(window_title)
@@ -317,6 +325,10 @@ def scroll(x: int, y: int, window_title: str, wheel_delta: int = -720, backgroun
 
 
 def right_click(x: int, y: int, window_title: Optional[str] = None, background: bool = False) -> bool:
+    from scripts.game_backend import current_backend
+    backend = current_backend()
+    if backend is not None:
+        return backend.right_click(x, y, window_title=window_title, background=background)
     """Right click at coordinates"""
     assert_input_allowed()
     print(f'[click] Right click: ({x}, {y})')

@@ -1,4 +1,5 @@
 import json
+import os
 import re
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple, Union
@@ -17,11 +18,20 @@ def _get_engine():
     if _ocr_engine is None:
         from rapidocr import RapidOCR
 
-        # Leave CPU capacity for the running game; each OCR model owns a pool.
-        _ocr_engine = RapidOCR(params={
-            "EngineConfig.onnxruntime.intra_op_num_threads": 2,
+        provider = os.environ.get("DELTA_OCR_PROVIDER", "cpu").strip().lower()
+        threads = int(os.environ.get("DELTA_OCR_THREADS", "2"))
+        params = {
+            "EngineConfig.onnxruntime.intra_op_num_threads": max(1, threads),
             "EngineConfig.onnxruntime.inter_op_num_threads": 1,
-        })
+        }
+        if provider == "dml":
+            try:
+                _ocr_engine = RapidOCR(params={**params, "EngineConfig.onnxruntime.use_dml": True})
+                return _ocr_engine
+            except Exception as exc:
+                print(f"[rapidocr] DirectML 初始化失败，回退 CPU：{exc}", flush=True)
+        # Leave CPU capacity for the running game; each OCR model owns a pool.
+        _ocr_engine = RapidOCR(params=params)
     return _ocr_engine
 
 
@@ -119,6 +129,10 @@ def _box_to_rect(box) -> Dict:
 def read_rapidocr_items(screenshot: Image.Image) -> Dict:
     from scripts.round_runtime import count
     count('ocrCalls')
+    from scripts.game_backend import current_backend
+    backend = current_backend()
+    if backend is not None:
+        return backend.read_rapidocr_items(screenshot)
     image = screenshot.convert("RGB")
     engine = _get_engine()
     # Game UI text is upright; the orientation classifier can flip numeric

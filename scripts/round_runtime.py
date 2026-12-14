@@ -106,6 +106,11 @@ class RoundSession:
         if self.game_info:
             return
         self.game_info['hwnd'] = hwnd
+        from scripts.game_backend import current_backend
+        backend = current_backend()
+        if backend is not None:
+            self.game_info['pid'] = backend.pid
+            return
         try:
             _, pid = win32process.GetWindowThreadProcessId(hwnd)
             self.game_info['pid'] = pid
@@ -120,6 +125,10 @@ class RoundSession:
         import win32process
 
         result = dict(self.game_info, closed=False, reason='game_window_missing_process_unknown')
+        from scripts.game_backend import current_backend
+        backend = current_backend()
+        if backend is not None and hasattr(backend, 'missing_game_window'):
+            return backend.missing_game_window(self.game_info)
         if self.game_handle is None:
             return result
         try:

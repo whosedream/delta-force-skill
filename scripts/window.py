@@ -24,6 +24,10 @@ def _matches_target_process(hwnd: int, window_title: str) -> bool:
 
 
 def get_window_handle(window_title: str) -> Optional[int]:
+    from scripts.game_backend import current_backend
+    backend = current_backend()
+    if backend is not None:
+        return backend.get_window_handle(window_title)
     """
     Find window by title, preferring the largest/visible window.
     Uses DWM to get actual window bounds, not the cached/shadow bounds.
@@ -99,6 +103,10 @@ def get_window_rect(window_title: str) -> Optional[Tuple[int, int, int, int]]:
 
 
 def get_window_info(window_title: str) -> Optional[dict]:
+    from scripts.game_backend import current_backend
+    backend = current_backend()
+    if backend is not None:
+        return backend.get_window_info(window_title)
     hwnd = get_window_handle(window_title)
     if not hwnd:
         return None
@@ -122,6 +130,10 @@ def get_window_info(window_title: str) -> Optional[dict]:
 
 
 def activate_window(window_title: str) -> bool:
+    from scripts.game_backend import current_backend
+    backend = current_backend()
+    if backend is not None:
+        return backend.activate_window(window_title)
     from scripts.device_activity import assert_input_allowed
     from scripts.keyboard import press_key
     assert_input_allowed()

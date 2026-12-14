@@ -59,6 +59,11 @@ def session_available():
 
 
 def assert_input_allowed():
+    from scripts.game_backend import current_backend
+    backend = current_backend()
+    if backend is not None:
+        backend.assert_input_allowed()
+        return
     require_permission()
     from scripts.round_runtime import require_time
     require_time()

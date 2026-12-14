@@ -384,6 +384,12 @@ def take_screenshot(window_title: str = "三角洲行动") -> str:
     The older implementation returned an in-memory image tuple. The CLI and game
     flows expect a saved path, so this final definition keeps that public API.
     """
+    from scripts.game_backend import current_backend
+    backend = current_backend()
+    if backend is not None:
+        from scripts.round_runtime import require_time
+        require_time()
+        return backend.take_screenshot(window_title)
     from scripts.round_runtime import require_time
     for attempt in range(9):
         require_time()
