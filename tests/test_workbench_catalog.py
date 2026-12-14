@@ -100,6 +100,13 @@ class WorkbenchCatalogTests(unittest.TestCase):
                {'text': '100', 'box': {'x': 865, 'y': 130}},
                {'text': '交易行', 'box': {'x': 86, 'y': 146}}]
         catalog.check_fill(row, item, 100)
+        # Direct coin purchase from Quartermaster (军需处) is allowed; barter channels stay rejected.
+        with patch.dict(row[2], {'text': '军需处'}):
+            catalog.check_fill(row, item, 100)
+        for bad_channel in ('军需处兑换', '前去兑换', '暂无售卖', '未知渠道'):
+            with self.subTest(channel=bad_channel), patch.dict(row[2], {'text': bad_channel}):
+                with self.assertRaises(ValueError):
+                    catalog.check_fill(row, item, 100)
         for text in ('原料A', '原料*2', '原料*10'):
             with patch.dict(row[0], {'text': text}), self.assertRaises(ValueError):
                 catalog.check_fill(row, item, 100)

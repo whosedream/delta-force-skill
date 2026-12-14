@@ -36,6 +36,7 @@ EXPECTED_SESSIONS = {
     "20261214_055841_971646": ("20261214_060104_366112.json", 73),
     "20261214_215641_455600": ("20261214_215924_715513.json", 21),
     "20261214_220527_911826": ("20261214_220650_396864.json", 6),
+    "20261215_003352_192586": ("20261215_003418_888307.json", 15),
 }
 
 
@@ -64,7 +65,7 @@ class ReplayCorpusTests(unittest.TestCase):
             self.assertEqual(len(self.sessions[name]), expected_count)
 
         total_frames = sum(len(self.sessions[k]) for k in EXPECTED_SESSIONS)
-        self.assertEqual(total_frames, 321)
+        self.assertEqual(total_frames, 336)
 
         from types import SimpleNamespace
         seen_cnuids = set()
@@ -340,6 +341,31 @@ class ReplayCorpusTests(unittest.TestCase):
             self.assertIn(nav["reason"], ("pre_lobby_startup", "unsafe_not_in_lobby"))
             self.assertEqual(rb.keys_pressed(), [])
             self.assertEqual(rb.clicks_made(), [])
+
+    def test_09_session_100_directml_workbench_fill_confirm_real_frame(self):
+        from datetime import timedelta
+        from scripts import rapidocr_reader, workbench_catalog
+        from scripts.price_trends import CHINA
+
+        daily = _load_daily("20261215_003418_888307.json")
+        frames = self.sessions["20261215_003352_192586"]
+        self.assertEqual(len(frames), 15)
+        candidate = {
+            **daily["workbenchTrial"]["candidate"],
+            "validUntil": (datetime.now(CHINA) + timedelta(hours=1)).isoformat(),
+        }
+        fill_frame = next(p for p in frames if "003406_899" in p.name)
+        rb = self._replay([fill_frame])
+        with use_backend(rb):
+            img = game._load_screenshot(str(fill_frame))
+            cost = rapidocr_reader.read_rapidocr_value(img, game.GAME_ID, "fill_confirm_cost")
+            self.assertTrue(cost["success"])
+            self.assertEqual(cost["value"], 22975.0)
+            crop = img.crop((int(img.width * 0.30), int(img.height * 0.22),
+                             int(img.width * 0.80), int(img.height * 0.64)))
+            words = game.read_rapidocr_items(crop)["items"]
+            # Real frame has 燃油 + 军需处 + 22,975 -> must pass check_fill without error.
+            workbench_catalog.check_fill(words, candidate, cost["value"])
 
 
 if __name__ == "__main__":

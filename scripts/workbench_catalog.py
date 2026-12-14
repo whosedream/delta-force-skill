@@ -127,7 +127,7 @@ def check_fill(words, item, price):
     from scripts.daily_strategy import parse_fill_rows
     material, = item['materials']
     labels = [w['text'].strip() for w in words if w['box']['y'] > 65 and w['box']['x'] < 650]
-    if (len(labels) != 2 or labels[1] != '交易行'
+    if (len(labels) != 2 or labels[1] not in ('交易行', '军需处')
             or not re.fullmatch(re.escape(material['itemName']) + r'(?:\s*[*×x]\s*1)?', labels[0])
             or price <= 0 or parse_fill_rows(words, [material], price, 960) != {material['itemName']: 1}):
         raise ValueError('工作台补料名称、数量或总价不符')
