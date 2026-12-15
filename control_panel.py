@@ -183,7 +183,12 @@ class ControlPanel(tk.Tk):
         self.output.insert("end", "配置保存在本项目 config.json，日志保存在 logs/control/。\n新电脑请运行 setup.cmd 重建环境，再重新选择路径、核对画面尺寸。\n")
         self.protocol("WM_DELETE_WINDOW", self.close)
         self.tray = TrayIcon(lambda action: self.events.put(('control', action)))
-        self.monitor = ActivityMonitor(2, on_external_input=self.on_external_input, is_own_input=self.is_own_input)
+        self.monitor = ActivityMonitor(
+            2,
+            on_external_input=self.on_external_input,
+            is_own_input=self.is_own_input,
+            on_ignored_event=self.on_ignored_input,
+        )
         self.monitor.__enter__()
         self.after(150, self.poll)
         if self.e2e_test:
@@ -311,6 +316,8 @@ class ControlPanel(tk.Tk):
                     self.next_text.set(value.strip())
                 self.output.insert("end", value)
                 self.output.see("end")
+            elif kind == 'ignored_takeover':
+                _append_takeover_log(value)
             elif kind == 'control':
                 if value == 'show':
                     self.deiconify()
@@ -414,6 +421,10 @@ class ControlPanel(tk.Tk):
                     self.permission.pause('验收任务未启动，已撤销游戏输入许可')
                 self.show_reservation()
 
+    def on_ignored_input(self, detail):
+        if self.permission.automatic and not self.e2e_test and isinstance(detail, dict):
+            self.events.put(('ignored_takeover', detail))
+
     def on_external_input(self):
         if self.permission.automatic and not self.e2e_test:
             monitor = getattr(self, 'monitor', None)
@@ -455,6 +466,18 @@ class ControlPanel(tk.Tk):
         self.tray.close()
         self.permission.close()
         self.destroy()
+
+
+def _append_takeover_log(detail):
+    if not detail:
+        return
+    try:
+        logs = ROOT / 'logs' / 'control'
+        logs.mkdir(parents=True, exist_ok=True)
+        with (logs / 'takeover-events.jsonl').open('a', encoding='utf-8') as log:
+            log.write(json.dumps(detail, ensure_ascii=False) + '\n')
+    except OSError:
+        pass
 
 
 if __name__ == "__main__":

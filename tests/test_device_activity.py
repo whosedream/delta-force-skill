@@ -231,6 +231,85 @@ class TakeoverDiagnosticTests(unittest.TestCase):
             self.assertEqual(len(rows), 1)
             self.assertEqual(rows[0]['targetProcess'], 'explorer.exe')
 
+    def test_game_window_center_warp_ignored_while_real_inputs_still_takeover(self):
+        import json
+        import queue
+        from types import SimpleNamespace
+        from control_panel import ControlPanel, _append_takeover_log
+
+        triggered = []
+        ignored = []
+        monitor = activity.ActivityMonitor(
+            5,
+            on_external_input=lambda: triggered.append(True),
+            on_ignored_event=lambda detail: ignored.append(detail),
+        )
+        monitor.last_activity = 100.0
+        # Prior assistant click on mode select button (187, 981).
+        monitor.observe_event(activity.INPUT_TAG, (187, 981), kind='mouse', message=0x0200, flags=activity.LLMHF_INJECTED)
+
+        with patch.object(activity.win32gui, 'GetForegroundWindow', return_value=77), \
+             patch.object(activity.win32gui, 'WindowFromPoint', return_value=77), \
+             patch.object(activity.win32gui, 'ClientToScreen', return_value=(0, 0)), \
+             patch.object(activity.win32gui, 'GetClientRect', return_value=(0, 0, 1920, 1080)), \
+             patch.object(activity, '_process_name_for_hwnd', return_value='DeltaForceClient-Win64-Shipping.exe'):
+            # Exact Round 103 Unreal SetCursorPos recenter jump: (187,981) -> (959,540).
+            monitor.observe_event(0, (959, 540), kind='mouse', message=0x0200, flags=0)
+            self.assertEqual(triggered, [])
+            self.assertEqual(monitor.last_activity, 100.0)
+            self.assertIsNone(monitor.last_external_event)
+            self.assertEqual(len(ignored), 1)
+            self.assertEqual(ignored[0]['ignoredReason'], 'game_center_warp')
+            self.assertEqual(ignored[0]['point'], [959, 540])
+            self.assertEqual(ignored[0]['foregroundProcess'], 'DeltaForceClient-Win64-Shipping.exe')
+
+            # Any immediate human movement away from center STILL triggers takeover immediately.
+            monitor.observe_event(0, (964, 540), kind='mouse', message=0x0200, flags=0)
+            self.assertEqual(len(triggered), 1)
+
+            # Click, wheel, and keyboard at exact center STILL trigger takeover.
+            monitor.observe_event(activity.INPUT_TAG, (187, 981), kind='mouse', message=0x0200, flags=activity.LLMHF_INJECTED)
+            monitor.observe_event(0, (959, 540), kind='mouse', message=0x0201, flags=0)
+            monitor.observe_event(0, (959, 540), kind='mouse', message=0x020A, flags=0)
+            monitor.observe_event(0, None, kind='keyboard', message=0x0100, flags=0)
+            self.assertEqual(len(triggered), 4)
+
+            # Small human drift (<20px) into center STILL triggers takeover.
+            monitor.observe_event(activity.INPUT_TAG, (950, 540), kind='mouse', message=0x0200, flags=activity.LLMHF_INJECTED)
+            monitor.observe_event(0, (959, 540), kind='mouse', message=0x0200, flags=0)
+            self.assertEqual(len(triggered), 5)
+
+            # Jump landing >2px away from center STILL triggers takeover.
+            monitor.observe_event(activity.INPUT_TAG, (187, 981), kind='mouse', message=0x0200, flags=activity.LLMHF_INJECTED)
+            monitor.observe_event(0, (963, 540), kind='mouse', message=0x0200, flags=0)
+            self.assertEqual(len(triggered), 6)
+
+        # Jump onto exact center of a NON-game window (e.g. explorer.exe) STILL triggers takeover.
+        with patch.object(activity.win32gui, 'GetForegroundWindow', return_value=88), \
+             patch.object(activity.win32gui, 'WindowFromPoint', return_value=88), \
+             patch.object(activity.win32gui, 'ClientToScreen', return_value=(0, 0)), \
+             patch.object(activity.win32gui, 'GetClientRect', return_value=(0, 0, 1920, 1080)), \
+             patch.object(activity, '_process_name_for_hwnd', return_value='explorer.exe'):
+            monitor.observe_event(activity.INPUT_TAG, (187, 981), kind='mouse', message=0x0200, flags=activity.LLMHF_INJECTED)
+            monitor.observe_event(0, (959, 540), kind='mouse', message=0x0200, flags=0)
+            self.assertEqual(len(triggered), 7)
+
+        # Control panel queues ignored warp and writes audit entry to takeover-events.jsonl.
+        with tempfile.TemporaryDirectory() as folder, patch('control_panel.ROOT', Path(folder)):
+            panel = SimpleNamespace(
+                e2e_test=False,
+                permission=Mock(automatic=True),
+                events=queue.Queue(),
+            )
+            ControlPanel.on_ignored_input(panel, ignored[0])
+            kind, payload = panel.events.get_nowait()
+            self.assertEqual(kind, 'ignored_takeover')
+            _append_takeover_log(payload)
+            jsonl = Path(folder) / 'logs' / 'control' / 'takeover-events.jsonl'
+            rows = [json.loads(line) for line in jsonl.read_text(encoding='utf-8').splitlines()]
+            self.assertEqual(len(rows), 1)
+            self.assertEqual(rows[0]['ignoredReason'], 'game_center_warp')
+
 
 if __name__ == '__main__':
     unittest.main()

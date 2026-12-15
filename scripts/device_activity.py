@@ -30,6 +30,9 @@ _MOUSE_BUTTON_MESSAGES = {
     0x020B, 0x020C,  # WM_XBUTTONDOWN / UP
 }
 _MOUSE_WHEEL_MESSAGES = {0x020A, 0x020E}  # WM_MOUSEWHEEL / WM_MOUSEHWHEEL
+GAME_CENTER_WARP_PROCESSES = frozenset({'deltaforceclient-win64-shipping.exe'})
+GAME_CENTER_WARP_TOLERANCE_PX = 2.0
+GAME_CENTER_WARP_MIN_DIST_PX = 20.0
 _monitor = None
 user32 = ctypes.WinDLL('user32', use_last_error=True)
 HOOKPROC = ctypes.WINFUNCTYPE(ctypes.c_ssize_t, ctypes.c_int, w.WPARAM, w.LPARAM)
@@ -133,9 +136,10 @@ def format_takeover_event(event):
 class ActivityMonitor:
     session_is_available = staticmethod(session_available)
 
-    def __init__(self, idle_minutes, *, on_external_input=None, is_own_input=None):
+    def __init__(self, idle_minutes, *, on_external_input=None, is_own_input=None, on_ignored_event=None):
         self.on_external_input = on_external_input
         self.is_own_input = is_own_input
+        self.on_ignored_event = on_ignored_event
         self.idle_seconds = idle_minutes * 60
         info = LASTINPUTINFO(ctypes.sizeof(LASTINPUTINFO), 0)
         if not user32.GetLastInputInfo(ctypes.byref(info)):
@@ -147,7 +151,49 @@ class ActivityMonitor:
         self.was_unavailable = False
         self._last_mouse_point = None
         self.last_external_event = None
+        self.last_ignored_event = None
         self.thread = threading.Thread(target=self._listen, daemon=True)
+
+    def _match_game_center_warp(self, extra, kind, message, point, delta_px):
+        """Return game process name only for single-step WM_MOUSEMOVE jumps onto the
+        active game window's exact client center (e.g. Unreal SetCursorPos recenter).
+        Fail-closed (returns None) on any mismatch or Win32 query error.
+        """
+        if (
+            extra != 0
+            or kind != 'mouse'
+            or message != 0x0200
+            or point is None
+            or not isinstance(delta_px, dict)
+            or float(delta_px.get('dist', 0.0)) < GAME_CENTER_WARP_MIN_DIST_PX
+        ):
+            return None
+        try:
+            fg_hwnd = win32gui.GetForegroundWindow()
+            if not fg_hwnd:
+                return None
+            px, py = int(point[0]), int(point[1])
+            target_hwnd = win32gui.WindowFromPoint((px, py))
+            if not target_hwnd:
+                return None
+            if target_hwnd != fg_hwnd:
+                root_hwnd = win32gui.GetAncestor(target_hwnd, win32con.GA_ROOT)
+                if root_hwnd != fg_hwnd:
+                    return None
+            client_left, client_top = win32gui.ClientToScreen(fg_hwnd, (0, 0))
+            _, _, client_w, client_h = win32gui.GetClientRect(fg_hwnd)
+            if client_w <= 0 or client_h <= 0:
+                return None
+            cx = client_left + client_w / 2.0
+            cy = client_top + client_h / 2.0
+            if abs(px - cx) > GAME_CENTER_WARP_TOLERANCE_PX or abs(py - cy) > GAME_CENTER_WARP_TOLERANCE_PX:
+                return None
+            proc = _process_name_for_hwnd(fg_hwnd)
+            if proc and proc.lower() in GAME_CENTER_WARP_PROCESSES:
+                return proc
+        except Exception:
+            return None
+        return None
 
     def observe(self, extra, *, own_control=False, event_meta=None):
         # Other software/remote-control input also counts as device use.
@@ -194,6 +240,18 @@ class ActivityMonitor:
                 'point': [int(point[0]), int(point[1])] if point is not None else None,
                 'deltaPx': delta_px,
             }
+            warp_proc = self._match_game_center_warp(extra, kind, message, point, delta_px)
+            if warp_proc is not None:
+                ignored = {
+                    **event_meta,
+                    'ignoredReason': 'game_center_warp',
+                    'foregroundProcess': warp_proc,
+                    'targetProcess': warp_proc,
+                }
+                self.last_ignored_event = ignored
+                if self.on_ignored_event is not None:
+                    self.on_ignored_event(ignored)
+                return
         self.observe(extra, own_control=own, event_meta=event_meta)
 
     def describe_last_external_event(self):
@@ -232,6 +290,11 @@ class ActivityMonitor:
         hooks = []
         try:
             self.thread_id = win32api.GetCurrentThreadId()
+            if self._last_mouse_point is None:
+                try:
+                    self._last_mouse_point = win32api.GetCursorPos()
+                except Exception:
+                    pass
             @HOOKPROC
             def keyboard(code, message, pointer):
                 if code >= 0:
