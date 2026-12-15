@@ -201,3 +201,42 @@ class RoundSpeedTests(unittest.TestCase):
             self.assertEqual(prod['skippedReasons']['workbench'], 'recipe_not_found')
             game.click_station_idle_slot.assert_called_once_with('workbench', background=False, overview=ov)
             self.assertEqual(game.click_item_by_ocr_text.call_args.kwargs['recipe_scan']['stationLevel'], 1)
+
+    def test_collection_post_click_reuses_full_ocr_without_narrow_title_crop(self):
+        image = Image.new('RGB', (1920, 1080))
+        ov_before = {
+            'success': True, 'cnuid': TEST_UID, 'screenshotPath': 'ov0.png',
+            'stationLevels': {'armor_bench': 1},
+            'ocr': {'items': [{'text': '防具台', 'box': {'x': 583, 'y': 617}},
+                              {'text': 'GIR野战胸挂', 'box': {'x': 580, 'y': 709}}]},
+        }
+        ov_after = {
+            'success': True, 'cnuid': TEST_UID, 'screenshotPath': 'post_space.png',
+            'stationLevels': {'armor_bench': 1},
+            'ocr': {'items': [{'text': '防具台', 'box': {'x': 583, 'y': 617}},
+                              {'text': '空闲中', 'box': {'x': 633, 'y': 799}}]},
+        }
+        reward_ocr = {'items': [
+            {'text': '获得奖励', 'box': {'x': 958, 'y': 251}},
+            {'text': '继续', 'box': {'x': 976, 'y': 1032}},
+        ]}
+        with game.production_account(TEST_UID), patch.multiple(game,
+            _load_production_state=Mock(return_value={'stations': {'armor_bench': {
+                'itemName': 'GIR野战胸挂', 'outputQuantity': 1}}}),
+            take_screenshot=Mock(return_value='post_click.png'),
+            _load_screenshot=Mock(return_value=image),
+            check_teqinchu_overview=Mock(return_value=ov_after),
+            check_station_complete=Mock(return_value={'stationButton': {'x': 583, 'y': 617},
+                'complete': True, 'screenshotPath': 'ov0.png'}),
+            _station_due_for_collect=Mock(return_value=(True, {})),
+            click=Mock(return_value=True),
+            read_rapidocr_items=Mock(return_value=reward_ocr),
+            dismiss_possible_reward_overlay=Mock(return_value={'pressed': True, 'screenshotPath': 'post_space.png'}),
+            check_teqinchu_idle_slot=Mock(return_value={'success': True, 'screenshotPath': 'post_space.png'}),
+            _record_collected_production=Mock(),
+        ), patch.object(game.time, 'sleep'):
+            res = game.collect_station_if_complete('armor_bench', ensure_window=False, overview=ov_before)
+            self.assertTrue(res['collected'])
+            # Real click_collect_button_if_visible ran full 1920x1080 OCR ONCE and collect_station reused it.
+            game.read_rapidocr_items.assert_called_once()
+            self.assertEqual(game.read_rapidocr_items.call_args.args[0].size, (1920, 1080))

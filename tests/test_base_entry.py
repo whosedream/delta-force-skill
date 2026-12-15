@@ -203,4 +203,49 @@ class BaseEntryTests(unittest.TestCase):
         with patch.object(game, '_ocr_texts', side_effect=AssertionError('combat must veto before crop')):
             self.assertEqual(game.classify_navigation_screen(image, combat_items), 'unsafe')
 
+    def test_enter_game_skips_popup_3x_crop_on_3d_base_and_tab_3x_crop_on_loading(self):
+        image = Image.new('RGB', (1920, 1080))
+        # 3D base frame with bottom-center 开始游戏: must only run the Tab 3x crop (864x291), not the popup 3x crop (864x228).
+        base_items = [
+            {'text': 'CN UID:111111111111_202612160302', 'box': {'x': 183, 'y': 15}},
+            {'text': '[世界]test:hi', 'box': {'x': 197, 'y': 926}},
+            {'text': '开始游戏', 'box': {'x': 973, 'y': 987}},
+        ]
+        seen_sizes = []
+
+        def fake_read(img):
+            seen_sizes.append(img.size)
+            if img.size == (1920, 1080):
+                return {'items': base_items}
+            return {'items': [{'text': 'Tab'}, {'text': '开始游戏'}]}
+
+        with patch.multiple(game,
+            take_screenshot=Mock(side_effect=['base.png', 'lobby.png']),
+            _load_screenshot=Mock(return_value=image),
+            read_rapidocr_items=Mock(side_effect=fake_read),
+            activate_window=Mock(return_value=True),
+            press_key=Mock(return_value=True),
+        ), patch.object(game.time, 'sleep'):
+            game.enter_game_by_tab_prompt()
+        # First call: full 1920x1080; second call: Tab 3x crop (864x522? no, .15w*.09h*3 = 864x291); third: post-tab full.
+        self.assertEqual(seen_sizes[0], (1920, 1080))
+        self.assertNotIn((864, 228), seen_sizes)
+        self.assertEqual(seen_sizes[1], (864, 291))
+
+        # Loading screen without base markers: skips Tab 3x crop completely.
+        loading_sizes = []
+
+        def fake_loading(img):
+            loading_sizes.append(img.size)
+            return {'items': [{'text': '正在预加载资源……', 'box': {'x': 960, 'y': 540}}, {'text': '0%', 'box': {'x': 960, 'y': 600}}]}
+
+        with patch.multiple(game,
+            take_screenshot=Mock(return_value='load.png'),
+            _load_screenshot=Mock(return_value=image),
+            read_rapidocr_items=Mock(side_effect=fake_loading),
+        ):
+            res = game.enter_game_by_tab_prompt()
+        self.assertEqual(res['reason'], 'tab_start_prompt_not_found')
+        self.assertNotIn((864, 291), loading_sizes)
+
 if __name__=='__main__':unittest.main()

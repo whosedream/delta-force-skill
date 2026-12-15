@@ -277,7 +277,18 @@ def enter_game_by_tab_prompt(*, popup_guard=None) -> Dict:
     evidence = items or [{'text': text} for text in texts]
     veto = _popup_safety_veto(before_image, evidence)
     popup = _detect_structural_popup_dismiss(before_image, evidence) if not veto else None
-    if not veto and popup is None and (len(texts) >= 2 or any(_popup_space_reason(text) for text in texts)):
+    bottom_start_game = any(
+        '开始游戏' in i['text']
+        and before_image.width * .40 <= i.get('box', {}).get('x', -1) <= before_image.width * .62
+        and i.get('box', {}).get('y', -1) >= before_image.height * .86
+        for i in items
+    )
+    if (
+        not veto
+        and popup is None
+        and not bottom_start_game
+        and (len(texts) >= 2 or any(_popup_space_reason(text) for text in texts))
+    ):
         prompt = before_image.crop((int(before_image.width * .43), int(before_image.height * .93),
                                     int(before_image.width * .58), before_image.height))
         prompt_texts = _ocr_texts(prompt.resize((prompt.width * 3, prompt.height * 3)))
@@ -304,7 +315,9 @@ def enter_game_by_tab_prompt(*, popup_guard=None) -> Dict:
     if veto and veto != 'base_prompt':
         return _result('enter_game_by_tab_prompt', success=False, reason='popup_safety_veto',
                        ocrTexts=texts, screenshotPath=before_path, veto=veto, **frame_evidence)
-    if not (has_start_game and has_tab):
+    if not (has_start_game and has_tab) and (
+        not items or has_start_game or any(marker in joined for marker in ('部门', '特勤处'))
+    ):
         width, height = before_image.size
         prompt = before_image.crop((int(width * .43), int(height * .87),
                                     int(width * .58), int(height * .96)))
@@ -3014,13 +3027,23 @@ def click_produce_button(background: bool = False) -> Dict:
 def _read_collection_title() -> Dict:
     path = take_screenshot(WINDOW_TITLE)
     image = _load_screenshot(path)
-    # This includes the top-center notice, outside the overview's left 45%.
-    title = image.crop((int(image.width * 0.32), int(image.height * 0.11),
-                        int(image.width * 0.96), int(image.height * 0.20)))
-    texts = [item['text'] for item in read_rapidocr_items(title)['items']]
+    # Run OCR on the full frame (already-warm DirectML shape) so post-click
+    # reward detection can reuse the exact same OCR without a second pass or
+    # compiling a narrow 1229x98 strip shader.
+    full_ocr = read_rapidocr_items(image)
+    all_items = full_ocr.get('items', [])
+    left, top = int(image.width * 0.32), int(image.height * 0.11)
+    right, bottom = int(image.width * 0.96), int(image.height * 0.20)
+    title_items = [
+        item for item in all_items
+        if not item.get('box')
+        or (left <= item['box'].get('x', -1) <= right and top <= item['box'].get('y', -1) <= bottom)
+    ]
+    texts = [item['text'] for item in title_items]
     names = [_normalize_ocr_match_text(re.sub(r"\s*[*×]\s*\d+\s*$", '', text)) for text in texts]
-    return _result('read_collection_title', names=names, ocrTexts=texts,
-                   reason='warehouse_full' if any('仓库空间不足' in name for name in names) else None,
+    all_names = [_normalize_ocr_match_text(item['text']) for item in all_items]
+    return _result('read_collection_title', names=names, ocrTexts=texts, fullOcr=full_ocr,
+                   reason='warehouse_full' if any('仓库空间不足' in name for name in all_names) else None,
                    screenshotPath=path)
 
 
@@ -3032,7 +3055,8 @@ def click_collect_button_if_visible(background: bool = False, expected_item_name
     if expected_item_name:
         if _normalize_ocr_match_text(expected_item_name) not in title['names']:
             return _result("click_collect_button_if_visible", clicked=False, identityVerified=False,
-                           reason="collection_title_not_verified", screenshotPath=title['screenshotPath'])
+                           reason="collection_title_not_verified", screenshotPath=title['screenshotPath'],
+                           fullOcr=title.get('fullOcr'))
     click_options = {'transaction_guard': True} if retry else {}
     collect_click = click_text_by_ocr("收取", background=background, **click_options)
     if not collect_click.get("clicked"):
@@ -3041,6 +3065,8 @@ def click_collect_button_if_visible(background: bool = False, expected_item_name
     collect_click["identityVerified"] = bool(expected_item_name and collect_click.get("clicked"))
     if not collect_click.get("clicked"):
         collect_click["reason"] = "collect_button_not_found"
+        if title.get('fullOcr') is not None:
+            collect_click['fullOcr'] = title['fullOcr']
     return collect_click
 
 
@@ -3243,7 +3269,7 @@ def collect_station_if_complete(station_name: str, background: bool = False, ens
         # without an extra screenshot, duplicate OCR, or template fallback.
         post_path = collect_button["screenshotPath"]
         post_image = _load_screenshot(post_path)
-        post_ocr = read_rapidocr_items(post_image)
+        post_ocr = collect_button.get("fullOcr") or read_rapidocr_items(post_image)
         prefetched_items = post_ocr.get("items", [])
         if _is_reward_overlay(post_image, prefetched_items):
             idle = _result("check_teqinchu_idle", success=False, idleSlotFound=False,
