@@ -288,7 +288,9 @@ def ensure_game():
                         (diagnostic_path / "launcher.txt").write_text(last_state, encoding="utf-8")
                         print(last_state, flush=True)
                         next_report = time.monotonic() + 15
-                    if any(marker in text for text in texts for marker in ("扫码登录", "请输入密码", "二维码登录")):
+                    if any(marker in text for text in texts for marker in (
+                        "扫码登录", "请输入密码", "请输入QQ密码", "请输入QQ账号", "密码登录", "二维码登录"
+                    )):
                         raise RuntimeError("启动器需要登录，请手动完成登录后重新启动任务。")
                     matches = [item for item in items if item["text"].strip() in ("开始游戏", "启动", "进入游戏")]
                     if len(matches) == 1:

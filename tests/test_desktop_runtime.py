@@ -195,16 +195,19 @@ class DesktopRuntimeTests(unittest.TestCase):
                                        win32con.SWP_NOZORDER | win32con.SWP_NOACTIVATE)
 
     def test_login_prompt_does_not_click_anything(self):
-        with patch.object(desktop, "settings", return_value=self.options), \
-             patch.object(desktop, "validate_paths", return_value=(Path("launcher.exe"), Path("client.exe"))), \
-             patch("scripts.window.get_window_info", return_value=None), \
-             patch.object(launcher, "_find_visible_window_by_process_name", return_value=1), \
-             patch.object(launcher, "_capture_hwnd", return_value=(Mock(size=(1400, 720)), None)), \
-             patch("scripts.rapidocr_reader.read_rapidocr_items", return_value={"items": [{"text": "扫码登录"}]}), \
-             patch.object(launcher, "_click_hwnd_client") as click:
-            with self.assertRaisesRegex(RuntimeError, "需要登录"):
-                desktop.ensure_game()
-            click.assert_not_called()
+        for prompt_texts in (["扫码登录"], ["密码登录", "请输入QQ账号", "请输入QQ密码"]):
+            with self.subTest(prompt_texts=prompt_texts), \
+                 patch.object(desktop, "settings", return_value=self.options), \
+                 patch.object(desktop, "validate_paths", return_value=(Path("launcher.exe"), Path("client.exe"))), \
+                 patch("scripts.window.get_window_info", return_value=None), \
+                 patch.object(launcher, "_find_visible_window_by_process_name", return_value=1), \
+                 patch.object(launcher, "_capture_hwnd", return_value=(Mock(size=(1400, 720)), None)), \
+                 patch("scripts.rapidocr_reader.read_rapidocr_items",
+                       return_value={"items": [{"text": t} for t in prompt_texts]}), \
+                 patch.object(launcher, "_click_hwnd_client") as click:
+                with self.assertRaisesRegex(RuntimeError, "需要登录"):
+                    desktop.ensure_game()
+                click.assert_not_called()
 
     def test_security_prompt_stops_before_game_input(self):
         with patch.object(desktop, "settings", return_value=self.options), \
