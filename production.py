@@ -347,9 +347,11 @@ def run_round(plan, *, retry_stations=None, result=None, workbench_preview=False
         if retry_stations is not None:
             from scripts.round_runtime import require_transaction
             require_transaction()
+        reusable_overview = game._reusable_overview(overview)
         collected = game.collect_completed_stations(skip_stations=busy + idle + excluded,
             **({'result': collection} if capture_progress else {}),
-            **({'retry': True} if retry_stations is not None else {}))
+            **({'retry': True} if retry_stations is not None else {}),
+            **({'overview': reusable_overview} if reusable_overview is not None else {}))
         result.update(collected=collected, collection=collected, warehouseFull=collected.get('warehouseFull', []))
         if retry_stations is not None:
             freed = set(collected.get('collected', [])) | set(idle)
@@ -400,6 +402,7 @@ def run_round(plan, *, retry_stations=None, result=None, workbench_preview=False
             candidates = {item['station']: [item, *item.get('alternatives', [])] for item in available}
             if capture_progress:
                 result.setdefault('production', {})['warehouseFull'] = result['warehouseFull']
+            prod_overview = game._reusable_overview(collected.get('postOverview'))
             result['production'] = game.produce_station_items(
                 {station: [item['itemName'] for item in items] for station, items in candidates.items()},
                 profit_guard=True,
@@ -409,6 +412,7 @@ def run_round(plan, *, retry_stations=None, result=None, workbench_preview=False
                                       'quotedAt': item['timestamp'], 'sourceVersion': plan['sourceVersion']}}
                        if 'conservativeRevenue' in item else {})} for items in candidates.values() for item in items},
                 **({'result': result.setdefault('production', {})} if capture_progress else {}),
+                **({'overview': prod_overview} if prod_overview is not None else {}),
             )
             if result['production'].get('reason') == 'unsafe_not_in_lobby':
                 raise game.UnsafeNavigation(f"制造后未能确认总览：unsafe_not_in_lobby，截图：{result['production']['screenshotPath']}")

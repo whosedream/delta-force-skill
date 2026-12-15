@@ -119,3 +119,85 @@ class RoundSpeedTests(unittest.TestCase):
              patch.object(game, '_find_station_anchor', return_value={'x': 100, 'y': 100}):
             result = game.check_teqinchu_overview(screenshot_path='same.png', ocr=ocr)
         self.assertIs(result['ocr'], ocr)
+
+    def test_collection_card_matches_reuses_overview_ocr_before_crop_fallback(self):
+        image = Image.new('RGB', (1920, 1080))
+        station = {'x': 239, 'y': 266}
+        ocr = {'items': [{'text': '多用途战术增高架', 'box': {'x': 209, 'y': 357}}]}
+        with patch.object(game, 'read_rapidocr_items', side_effect=AssertionError('must reuse overview ocr')):
+            self.assertTrue(game._collection_card_matches(image, station, '多用途战术增高架', ocr))
+        with patch.object(game, 'read_rapidocr_items', return_value={'items': [{'text': '多用途战术增高架'}]}) as read:
+            self.assertTrue(game._collection_card_matches(image, station, '多用途战术增高架', {'items': []}))
+        read.assert_called_once()
+
+    def test_reward_overlay_collect_reuses_post_click_and_post_space_frames(self):
+        image = Image.new('RGB', (1920, 1080))
+        ov_before = {
+            'success': True, 'cnuid': TEST_UID, 'screenshotPath': 'ov0.png',
+            'stationLevels': {'tech_center': 1},
+            'ocr': {'items': [{'text': '技术中心', 'box': {'x': 239, 'y': 266}},
+                              {'text': '多用途战术增高架', 'box': {'x': 209, 'y': 357}}]},
+        }
+        ov_after = {
+            'success': True, 'cnuid': TEST_UID, 'screenshotPath': 'post_space.png',
+            'stationLevels': {'tech_center': 1},
+            'ocr': {'items': [{'text': '技术中心', 'box': {'x': 239, 'y': 266}},
+                              {'text': '空闲中', 'box': {'x': 280, 'y': 448}}]},
+        }
+        reward_ocr = {'items': [
+            {'text': '获得奖励', 'box': {'x': 958, 'y': 251}},
+            {'text': '继续', 'box': {'x': 976, 'y': 1032}},
+        ]}
+        with game.production_account(TEST_UID), patch.multiple(game,
+            _load_production_state=Mock(return_value={'stations': {'tech_center': {
+                'itemName': '多用途战术增高架', 'outputQuantity': 1}}}),
+            _load_screenshot=Mock(return_value=image),
+            check_teqinchu_overview=Mock(return_value=ov_after),
+            check_station_complete=Mock(return_value={'stationButton': {'x': 239, 'y': 266},
+                'complete': True, 'screenshotPath': 'ov0.png'}),
+            _station_due_for_collect=Mock(return_value=(True, {})),
+            click=Mock(return_value=True),
+            click_collect_button_if_visible=Mock(return_value={
+                'clicked': False, 'reason': 'collection_title_not_verified', 'screenshotPath': 'post_click.png'}),
+            read_rapidocr_items=Mock(return_value=reward_ocr),
+            dismiss_possible_reward_overlay=Mock(return_value={'pressed': True, 'screenshotPath': 'post_space.png'}),
+            check_teqinchu_idle_slot=Mock(return_value={'success': True, 'screenshotPath': 'post_space.png'}),
+            _record_collected_production=Mock(),
+        ), patch.object(game.time, 'sleep'):
+            res = game.collect_station_if_complete('tech_center', ensure_window=False, overview=ov_before)
+            self.assertTrue(res['collected'])
+            self.assertIs(res['postOverview'], ov_after)
+            # Only one full OCR on post_click.png (reused for reward detection), never duplicated.
+            game.read_rapidocr_items.assert_called_once()
+            # Post-space screenshot passed directly to check_teqinchu_overview without extra capture.
+            game.check_teqinchu_overview.assert_called_once_with(screenshot_path='post_space.png')
+            # Idle check only ran once on post_space.png using ov_after['ocr'] (not on reward overlay).
+            game.check_teqinchu_idle_slot.assert_called_once_with(
+                station_name='tech_center', screenshot_path='post_space.png', ocr=ov_after['ocr'])
+            game._record_collected_production.assert_called_once_with('tech_center', identity_verified=True)
+
+    def test_collect_and_produce_handoff_verified_overview_without_recapture(self):
+        ov = {
+            'success': True, 'cnuid': TEST_UID, 'screenshotPath': 'ov.png',
+            'stationLevels': dict.fromkeys(game.STATIONS, 1),
+            'ocr': {'items': [{'text': '技术中心', 'box': {'x': 239, 'y': 266}}]},
+        }
+        with patch.multiple(game,
+            ensure_game_window_front=Mock(side_effect=AssertionError('must reuse verified overview')),
+            check_game_safe_for_automation=Mock(side_effect=AssertionError('must reuse verified overview')),
+            ensure_manufacturing=Mock(side_effect=AssertionError('first station must reuse handed-off overview')),
+            _station_has_active_production=Mock(return_value=(False, None)),
+            evaluate_production_item=Mock(return_value={'profitKnown': True, 'expectedProfit': 100}),
+            check_station_state=Mock(return_value={'state': 'idle'}),
+            click_station_idle_slot=Mock(return_value={'clicked': True}),
+            click_item_by_ocr_text=Mock(return_value={'clicked': False, 'reason': 'recipe_not_found'}),
+            take_screenshot=Mock(return_value='after.png'),
+            _ensure_teqinchu_overview=Mock(return_value=({'success': True, 'screenshotPath': 'end.png'}, [])),
+            record_collection=Mock(),
+        ), patch.object(game.time, 'sleep'):
+            coll = game.collect_completed_stations(skip_stations=tuple(game.STATIONS), overview=ov)
+            self.assertIs(coll['postOverview'], ov)
+            prod = game.produce_station_items({'workbench': ['missing']}, overview=coll['postOverview'])
+            self.assertEqual(prod['skippedReasons']['workbench'], 'recipe_not_found')
+            game.click_station_idle_slot.assert_called_once_with('workbench', background=False, overview=ov)
+            self.assertEqual(game.click_item_by_ocr_text.call_args.kwargs['recipe_scan']['stationLevel'], 1)

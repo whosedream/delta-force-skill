@@ -2688,11 +2688,39 @@ def sync_overview_remaining_times(*, overview=None) -> Dict:
     )
 
 
-def click_station_idle_slot(station_name: str, background: bool = False) -> Dict:
-    path = take_screenshot(WINDOW_TITLE)
-    image = _load_screenshot(path)
-    game_width = image.width
-    ocr = read_rapidocr_items(image.crop((0, 0, int(image.width * .45), image.height)))
+def _reusable_overview(overview: Optional[Dict]) -> Optional[Dict]:
+    if (
+        isinstance(overview, dict)
+        and overview.get("success")
+        and overview.get("screenshotPath")
+        and isinstance(overview.get("ocr"), dict)
+        and overview["ocr"].get("items")
+    ):
+        return overview
+    return None
+
+
+def _is_reward_overlay(image: Image.Image, items: List[Dict]) -> bool:
+    popup = _detect_structural_popup_dismiss(image, items)
+    return bool(
+        popup and popup["action"] == "space"
+        and re.sub(r"\s+", "", popup["text"]) == "继续"
+        and any(re.sub(r"\s+", "", item["text"]) == "获得奖励" for item in items)
+    )
+
+
+def click_station_idle_slot(station_name: str, background: bool = False, *, overview: Optional[Dict] = None) -> Dict:
+    reusable = _reusable_overview(overview)
+    if reusable is not None:
+        path = reusable["screenshotPath"]
+        image = _load_screenshot(path)
+        game_width = image.width
+        ocr = reusable["ocr"]
+    else:
+        path = take_screenshot(WINDOW_TITLE)
+        image = _load_screenshot(path)
+        game_width = image.width
+        ocr = read_rapidocr_items(image.crop((0, 0, int(image.width * .45), image.height)))
     station = _find_station_anchor(image, station_name, game_width, ocr=ocr)
     if not station:
         return _result(
@@ -3004,18 +3032,30 @@ def click_collect_button_if_visible(background: bool = False, expected_item_name
     return collect_click
 
 
-def _collection_card_matches(image: Image.Image, station: Dict, item_name: str) -> bool:
+def _collection_card_matches(image: Image.Image, station: Dict, item_name: str, ocr: Optional[Dict] = None) -> bool:
     # The result title is below the station heading; the badge ROI is too narrow.
-    title = image.crop((max(0, int(station["x"] - image.width * 0.08)),
-                        int(station["y"] + image.height * 0.06),
-                        min(image.width, int(station["x"] + image.width * 0.13)),
-                        int(station["y"] + image.height * 0.10)))
+    left = max(0, int(station["x"] - image.width * 0.08))
+    top = int(station["y"] + image.height * 0.06)
+    right = min(image.width, int(station["x"] + image.width * 0.13))
+    bottom = int(station["y"] + image.height * 0.10)
+    target = _normalize_ocr_match_text(item_name)
+    if isinstance(ocr, dict) and ocr.get("items"):
+        in_box = [
+            _normalize_ocr_match_text(item["text"])
+            for item in ocr["items"]
+            if item.get("box")
+            and left <= item["box"]["x"] <= right
+            and top <= item["box"]["y"] <= bottom
+        ]
+        if target in in_box:
+            return True
+    title = image.crop((left, top, right, bottom))
     names = [_normalize_ocr_match_text(item["text"]) for item in read_rapidocr_items(title)["items"]]
-    return _normalize_ocr_match_text(item_name) in names
+    return target in names
 
 
 def collect_station_if_complete(station_name: str, background: bool = False, ensure_window: bool = True,
-                                *, retry: bool = False) -> Dict:
+                                *, retry: bool = False, overview: Optional[Dict] = None) -> Dict:
     steps = []
     record = _load_production_state()["stations"].get(station_name, {})
     expected_name = record.get("itemName") if record.get("outputQuantity") else None
@@ -3033,7 +3073,7 @@ def collect_station_if_complete(station_name: str, background: bool = False, ens
         )
         steps.append(dismiss_possible_reward_overlay())
 
-    overview = check_teqinchu_overview()
+    overview = _reusable_overview(overview) or check_teqinchu_overview()
     steps.append(overview)
     current_collect = ({'clicked': False, 'reason': 'already_in_overview'} if overview.get('success')
                        else click_collect_button_if_visible(background=background, expected_item_name=expected_name,
@@ -3110,6 +3150,7 @@ def collect_station_if_complete(station_name: str, background: bool = False, ens
             reason="not_complete_or_due",
             steps=steps,
             screenshotPath=complete.get("screenshotPath"),
+            **({"postOverview": overview} if _reusable_overview(overview) else {}),
         )
 
     # Three-state handling:
@@ -3153,7 +3194,9 @@ def collect_station_if_complete(station_name: str, background: bool = False, ens
 
     card_verified = False
     if expected_name:
-        card_verified = _collection_card_matches(_load_screenshot(complete["screenshotPath"]), station, expected_name)
+        card_verified = _collection_card_matches(
+            _load_screenshot(complete["screenshotPath"]), station, expected_name, overview.get("ocr")
+        )
         if not card_verified:
             return _result("collect_station", station=station_name, complete=True, collected=False,
                            reason="collection_card_name_not_verified", steps=steps,
@@ -3170,6 +3213,8 @@ def collect_station_if_complete(station_name: str, background: bool = False, ens
     if collect_button.get('reason') == 'warehouse_full':
         return _result('collect_station', station=station_name, complete=True, collected=False,
                        reason='warehouse_full', steps=steps, screenshotPath=collect_button['screenshotPath'])
+    prefetched_items = None
+    post_overview = None
     if collect_button.get("clicked"):
         clicked = True
         time.sleep(0.8)
@@ -3180,24 +3225,42 @@ def collect_station_if_complete(station_name: str, background: bool = False, ens
                            reason='warehouse_full', steps=steps, screenshotPath=notice['screenshotPath'])
         steps.append(dismiss_possible_reward_overlay())
         time.sleep(0.5)
-    idle = check_teqinchu_idle_slot(station_name=station_name)
+        idle = check_teqinchu_idle_slot(station_name=station_name)
+    elif collect_button.get("screenshotPath"):
+        # Reuse the post-click frame once: identify the reward overlay directly
+        # without an extra screenshot, duplicate OCR, or template fallback.
+        post_path = collect_button["screenshotPath"]
+        post_image = _load_screenshot(post_path)
+        post_ocr = read_rapidocr_items(post_image)
+        prefetched_items = post_ocr.get("items", [])
+        if _is_reward_overlay(post_image, prefetched_items):
+            idle = _result("check_teqinchu_idle", success=False, idleSlotFound=False,
+                           idleSlot=None, reason="reward_overlay_detected", screenshotPath=post_path)
+        else:
+            idle = check_teqinchu_idle_slot(station_name=station_name, screenshot_path=post_path, ocr=post_ocr)
+    else:
+        idle = check_teqinchu_idle_slot(station_name=station_name)
     steps.append(idle)
     post_reward_level = None
     if clicked and not idle.get("success"):
         # The reward can remain visible after Space. Never repeat the collection click.
         path = idle["screenshotPath"]
         returned = False
-        for _ in range(1 if collect_button.get("clicked") else 2):
+        for attempt in range(1 if collect_button.get("clicked") else 2):
             image = _load_screenshot(path)
-            items = read_rapidocr_items(image)["items"]
-            popup = _detect_structural_popup_dismiss(image, items)
-            if not (popup and popup["action"] == "space"
-                    and re.sub(r"\s+", "", popup["text"]) == "继续"
-                    and any(re.sub(r"\s+", "", item["text"]) == "获得奖励" for item in items)):
+            if attempt == 0 and prefetched_items is not None:
+                items = prefetched_items
+            else:
+                items = read_rapidocr_items(image)["items"]
+            if not _is_reward_overlay(image, items):
                 break
-            steps.append(dismiss_possible_reward_overlay())
-            time.sleep(0.5)
-            overview = check_teqinchu_overview()
+            dismiss = dismiss_possible_reward_overlay()
+            steps.append(dismiss)
+            if dismiss.get("screenshotPath"):
+                overview = check_teqinchu_overview(screenshot_path=dismiss["screenshotPath"])
+            else:
+                time.sleep(0.5)
+                overview = check_teqinchu_overview()
             steps.append(overview)
             path = overview["screenshotPath"]
             if overview["success"]:
@@ -3212,6 +3275,7 @@ def collect_station_if_complete(station_name: str, background: bool = False, ens
         steps.append(idle)
         if idle["success"]:
             post_reward_level = overview["stationLevels"][station_name]
+            post_overview = _reusable_overview(overview)
 
     collected = bool(clicked and idle.get("success"))
     if collected:
@@ -3228,11 +3292,13 @@ def collect_station_if_complete(station_name: str, background: bool = False, ens
         idleVerified=idle.get("success"),
         steps=steps,
         screenshotPath=idle.get("screenshotPath"),
+        **({"postOverview": post_overview} if post_overview is not None else {}),
     )
 
 
 def collect_completed_stations(background: bool = False, skip_stations: Tuple[str, ...] = (),
-                               *, result: Optional[Dict] = None, retry: bool = False) -> Dict:
+                               *, result: Optional[Dict] = None, retry: bool = False,
+                               overview: Optional[Dict] = None) -> Dict:
     summary = result if result is not None else {}
     steps = summary.setdefault('steps', [])
     collected = summary.setdefault('collected', [])
@@ -3242,41 +3308,51 @@ def collect_completed_stations(background: bool = False, skip_stations: Tuple[st
                            warehouseFull=warehouse_full))
     if all(station in skip_stations for station in STATIONS):
         skipped.extend(STATIONS)
+        if _reusable_overview(overview) is not None:
+            summary['postOverview'] = overview
         return summary
-    window_ready = ensure_game_window_front()
-    steps.append(window_ready)
-    if not window_ready.get("success"):
-        return _result(
-            "collect_completed",
-            success=False,
-            reason="game_window_not_ready",
-            collected=collected,
-            skipped=list(STATIONS),
-            steps=steps,
-        )
+    current_overview = _reusable_overview(overview)
+    if current_overview is None:
+        window_ready = ensure_game_window_front()
+        steps.append(window_ready)
+        if not window_ready.get("success"):
+            return _result(
+                "collect_completed",
+                success=False,
+                reason="game_window_not_ready",
+                collected=collected,
+                skipped=list(STATIONS),
+                steps=steps,
+            )
 
-    safe_check = check_game_safe_for_automation()
-    steps.append(safe_check)
-    if not safe_check.get("safe"):
-        return _result(
-            "collect_completed",
-            success=False,
-            reason="game_unsafe_for_automation",
-            reasonDetail=safe_check.get("reason"),
-            detectedState=safe_check.get("detectedState"),
-            collected=collected,
-            skipped=list(STATIONS),
-            steps=steps,
-            screenshotPath=safe_check.get("screenshotPath"),
-        )
+        safe_check = check_game_safe_for_automation()
+        steps.append(safe_check)
+        if not safe_check.get("safe"):
+            return _result(
+                "collect_completed",
+                success=False,
+                reason="game_unsafe_for_automation",
+                reasonDetail=safe_check.get("reason"),
+                detectedState=safe_check.get("detectedState"),
+                collected=collected,
+                skipped=list(STATIONS),
+                steps=steps,
+                screenshotPath=safe_check.get("screenshotPath"),
+            )
+        current_overview = _reusable_overview(safe_check.get("overview"))
 
+    pending_stations = [station for station in STATIONS if station not in skip_stations]
     for station in STATIONS:
         if station in skip_stations:
             skipped.append(station)
             continue
         summary['currentStation'] = station
-        station_result = collect_station_if_complete(station, background=background, ensure_window=False,
-                                                     **({'retry': True} if retry else {}))
+        station_result = collect_station_if_complete(
+            station, background=background, ensure_window=False,
+            **({'retry': True} if retry else {}),
+            **({'overview': current_overview} if current_overview is not None else {}),
+        )
+        current_overview = _reusable_overview(station_result.get('postOverview'))
         steps.append(station_result)
         if station_result.get('reason') == 'unsafe_not_in_lobby':
             summary.update(success=False, reason=station_result['reason'], screenshotPath=station_result['screenshotPath'])
@@ -3290,9 +3366,12 @@ def collect_completed_stations(background: bool = False, skip_stations: Tuple[st
         else:
             skipped.append(station)
         print(f"领取检查 {STATION_LABELS[station]}：collected={bool(station_result.get('collected'))}, reason={station_result.get('reason')}", flush=True)
-        time.sleep(0.4)
-    final_path = take_screenshot(WINDOW_TITLE)
+        if station != pending_stations[-1]:
+            time.sleep(0.4)
+    final_path = current_overview['screenshotPath'] if current_overview is not None else take_screenshot(WINDOW_TITLE)
     summary.update(reason='warehouse_full' if warehouse_full else None, screenshotPath=final_path)
+    if current_overview is not None:
+        summary['postOverview'] = current_overview
     record_collection(summary)
     return summary
 
@@ -4731,9 +4810,16 @@ def click_item_by_ocr_text(
         # text before matching or deciding that scrolling reached the bottom.
         ocr = read_rapidocr_items(image.crop((0, 0, int(image.width * .35), image.height)))
         require_transaction()
+        station_level = scan.get('stationLevel')
+        locked_y = image.height
+        if 'workbenchAccount' not in scan and station_level in (1, 2):
+            for label in ocr.get('items', []):
+                lock_match = re.search(r'Lv\.?\s*([123])\s*解锁', label['text'], re.I)
+                if lock_match and int(lock_match.group(1)) > station_level:
+                    locked_y = min(locked_y, label['box']['y'])
         items = sorted([item for item in ocr.get('items', [])
                         if image.width * .095 <= item['box']['x'] < image.width * .28
-                        and image.height * .15 <= item['box']['y'] < image.height * .91
+                        and image.height * .15 <= item['box']['y'] < min(image.height * .91, locked_y)
                         and _normalize_ocr_match_text(item['text'])],
                        key=lambda item: item['box']['y'])
         for item in items:
@@ -4752,6 +4838,8 @@ def click_item_by_ocr_text(
         if attempt >= scan.get('scannedThrough', -1):
             scan.update(scannedThrough=attempt, signature=signature, rowPositions=positions)
         candidates = _find_ocr_item_candidate(items, query)
+        if 'workbenchAccount' not in scan and locked_y < image.height and not candidates:
+            scan['complete'] = True
         if 'workbenchAccount' in scan:
             labels = ocr['items']
             ids = set().union(*(_record_cnuids(i['text']) for i in labels if i['box']['y'] < image.height * .08))
@@ -4901,6 +4989,7 @@ def produce_station_item(
     economic_overrides: Optional[Dict] = None,
     recipe_scan: Optional[Dict] = None,
     progress: Optional[Dict] = None,
+    overview: Optional[Dict] = None,
 ) -> Dict:
     steps = []
     if progress is not None:
@@ -4980,18 +5069,30 @@ def produce_station_item(
 
     if recipe_scan is None or not recipe_scan.get('stationEntered'):
         # Recheck from a new frame after collection. A verified overview can have no idle slots.
+        reusable_overview = _reusable_overview(overview)
         for after_collection in (False, True):
-            navigation = ensure_manufacturing(background=background)
+            if not after_collection and reusable_overview is not None:
+                navigation = _result('ensure_manufacturing', safe=True, overview=reusable_overview,
+                                     screenshotPath=reusable_overview['screenshotPath'])
+            else:
+                reusable_overview = None
+                navigation = ensure_manufacturing(background=background)
             steps.append(navigation)
             if not navigation['safe']:
                 return _result('produce_station_item', success=False, station=station_name,
                                itemName=item_name, reason='unsafe_not_in_lobby', steps=steps,
                                screenshotPath=navigation['screenshotPath'])
-            station_state = check_station_state(station_name, navigation['overview'])
+            nav_overview = navigation['overview']
+            if recipe_scan is not None and 'stationLevel' not in recipe_scan:
+                nav_level = (nav_overview.get('stationLevels') or {}).get(station_name)
+                if nav_level in (1, 2):
+                    recipe_scan['stationLevel'] = nav_level
+            station_state = check_station_state(station_name, nav_overview)
             steps.append(station_state)
             due = station_state['state'] == 'busy_or_not_ready' and station_state['due']
             if after_collection or not (station_state.get('complete') or due):
                 break
+            reusable_overview = None
             collection = collect_station_if_complete(station_name, background=background, ensure_window=False)
             collection["action"] = "collect_station_before_produce"
             steps.append(collection)
@@ -5014,7 +5115,10 @@ def produce_station_item(
                 screenshotPath=station_state.get("screenshotPath"),
             )
 
-        idle_click = click_station_idle_slot(station_name, background=background)
+        idle_click = click_station_idle_slot(
+            station_name, background=background,
+            **({'overview': nav_overview} if _reusable_overview(nav_overview) is not None else {}),
+        )
         steps.append(idle_click)
         if not idle_click.get("clicked"):
             return _result(
@@ -5194,6 +5298,7 @@ def produce_station_items(
     profit_guard: bool = True,
     economic_overrides: Optional[Dict[str, Dict]] = None,
     result: Optional[Dict] = None,
+    overview: Optional[Dict] = None,
 ) -> Dict:
     capture_progress = result is not None
     summary = result if result is not None else {}
@@ -5218,32 +5323,41 @@ def produce_station_items(
             steps=steps,
         )
 
-    window_ready = ensure_game_window_front()
-    steps.append(window_ready)
-    if not window_ready.get("success"):
-        return _result(
-            "produce_station_items",
-            success=False,
-            reason="game_window_not_ready",
-            itemSpecs=item_specs,
-            steps=steps,
-        )
+    current_overview = _reusable_overview(overview)
+    if current_overview is not None:
+        safe_check = _result("check_game_safe_for_automation", safe=True, detectedState="teqinchu_overview",
+                             reason=None, overview=current_overview, screenshotPath=current_overview["screenshotPath"])
+        steps.append(safe_check)
+    else:
+        window_ready = ensure_game_window_front()
+        steps.append(window_ready)
+        if not window_ready.get("success"):
+            return _result(
+                "produce_station_items",
+                success=False,
+                reason="game_window_not_ready",
+                itemSpecs=item_specs,
+                steps=steps,
+            )
 
-    safe_check = check_game_safe_for_automation()
-    steps.append(safe_check)
-    if not safe_check.get("safe"):
-        return _result(
-            "produce_station_items",
-            success=False,
-            reason="game_unsafe_for_automation",
-            reasonDetail=safe_check.get("reason"),
-            detectedState=safe_check.get("detectedState"),
-            itemSpecs=item_specs,
-            produced=produced,
-            skipped=list(item_specs.values()),
-            steps=steps,
-            screenshotPath=safe_check.get("screenshotPath"),
-        )
+        safe_check = check_game_safe_for_automation()
+        steps.append(safe_check)
+        if not safe_check.get("safe"):
+            return _result(
+                "produce_station_items",
+                success=False,
+                reason="game_unsafe_for_automation",
+                reasonDetail=safe_check.get("reason"),
+                detectedState=safe_check.get("detectedState"),
+                itemSpecs=item_specs,
+                produced=produced,
+                skipped=list(item_specs.values()),
+                steps=steps,
+                screenshotPath=safe_check.get("screenshotPath"),
+            )
+        current_overview = _reusable_overview(safe_check.get("overview"))
+
+    verified_levels = dict((safe_check.get("overview") or {}).get("stationLevels") or {})
 
     for station in STATIONS:
         item_spec = item_specs.get(station)
@@ -5256,7 +5370,10 @@ def produce_station_items(
 
         result = None
         candidate_results = []
-        recipe_scan = {}
+        station_level = verified_levels.get(station)
+        recipe_scan = {'stationLevel': station_level} if station_level in (1, 2) else {}
+        station_overview = current_overview
+        current_overview = None
         summary['currentStation'] = station
         station_progress = {'station': station, 'candidateAttempts': candidate_results}
         if capture_progress:
@@ -5278,7 +5395,9 @@ def produce_station_items(
                 economic_overrides=(economic_overrides or {}).get(item_name, (economic_overrides or {}).get(station)),
                 recipe_scan=recipe_scan,
                 **({'progress': candidate_progress} if capture_progress else {}),
+                **({'overview': station_overview} if station_overview is not None else {}),
             )
+            station_overview = None
             result["candidateIndex"] = index
             result["candidateItemName"] = item_name
             if capture_progress:

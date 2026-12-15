@@ -38,6 +38,7 @@ EXPECTED_SESSIONS = {
     "20261214_220527_911826": ("20261214_220650_396864.json", 6),
     "20261215_003352_192586": ("20261215_003418_888307.json", 15),
     "20261215_004531_254553": ("20261215_004817_287666.json", 30),
+    "20261215_130857_885646": ("20261215_131316_222483.json", 62),
 }
 
 
@@ -66,7 +67,7 @@ class ReplayCorpusTests(unittest.TestCase):
             self.assertEqual(len(self.sessions[name]), expected_count)
 
         total_frames = sum(len(self.sessions[k]) for k in EXPECTED_SESSIONS)
-        self.assertEqual(total_frames, 366)
+        self.assertEqual(total_frames, 428)
 
         from types import SimpleNamespace
         seen_cnuids = set()
@@ -193,9 +194,15 @@ class ReplayCorpusTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "preparation_guide_still_visible"):
                 production.run_round(prepared, result={})
 
-        # Then replay all 23 consecutive collection frames (bypassing guide dismiss which didn't exist in round 90).
+        # Then replay only the 8 real transition frames (overview/reward/post-space) for all 3 stations
+        # (bypassing guide dismiss which didn't exist in round 90), verifying redundant captures are eliminated.
+        transition_seq = [seq[i] for i in (0, 3, 5, 7, 10, 12, 17, 19)]
         progress = {}
-        rb = self._replay(seq, fail_after_frames=len(seq), fail_exception=RuntimeError("simulated_window_loss"))
+        rb = self._replay(
+            transition_seq,
+            fail_after_frames=len(transition_seq),
+            fail_exception=RuntimeError("simulated_window_loss"),
+        )
         with use_backend(rb), \
              patch.object(production, "load_config", return_value={}), \
              patch.object(game, "clear_preparation_guide", side_effect=lambda ov, res: ov), \
@@ -214,7 +221,8 @@ class ReplayCorpusTests(unittest.TestCase):
         self.assertEqual(progress["collection"]["collected"], list(old_stations))
         self.assertEqual(len(after["saleBatches"]), 3)
         self.assertEqual(after["stations"], {})
-        self.assertEqual(len(rb.clicks_made()), 3)
+        # 3 collection clicks + 1 immediate idle-slot click reusing postOverview before frame 9 raises window loss.
+        self.assertEqual(len(rb.clicks_made()), 4)
         self.assertEqual(rb.keys_pressed(), ["space"] * 4)
         self.assertEqual(progress["stationLevels"]["pharmacy_station"], 1)
         self.assertEqual(progress["stationSkips"], {})
@@ -412,6 +420,86 @@ class ReplayCorpusTests(unittest.TestCase):
             rem29 = game.read_teqinchu_overview_remaining_times(screenshot_path=str(frames[29]), ocr=ov29["ocr"])
             self.assertEqual(rem29["stations"]["workbench"]["text"], "07:29:50")
             self.assertEqual(rem29["stations"]["workbench"]["remainingSeconds"], 26990)
+
+    def test_11_session_102_four_station_collect_locked_cutoff_and_mixed_channel_fill(self):
+        from datetime import timedelta
+        from scripts import daily_strategy, rapidocr_reader, workbench_catalog
+        from scripts.price_trends import CHINA
+
+        daily = _load_daily("20261215_131316_222483.json")
+        frames = self.sessions["20261215_130857_885646"]
+        self.assertEqual(len(frames), 62)
+        uid = daily["cnuid"]
+
+        # 1. All 4 stations collect cleanly in only 9 transition frames (overview -> [reward, post_space] * 4).
+        old_stations = {}
+        for s in daily["collection"]["steps"]:
+            if s.get("collected"):
+                old_stations[s["station"]] = next(
+                    t["record"] for t in s["steps"] if t.get("action") == "check_station_due_for_collect"
+                )
+        self.assertEqual(set(old_stations), set(game.STATIONS))
+        collect_frames = [frames[i] for i in (12, 13, 15, 18, 20, 23, 25, 28, 30)]
+        rb_coll = self._replay(collect_frames)
+        with use_backend(rb_coll), game.production_account(uid):
+            st = game._load_production_state()
+            st["stations"] = old_stations
+            game._save_production_state(st)
+            ov0 = game.check_teqinchu_overview()
+            self.assertTrue(ov0["success"])
+            self.assertEqual(ov0["cnuid"], uid)
+            coll = game.collect_completed_stations(overview=ov0)
+            after = game._load_production_state()
+        self.assertEqual(coll["collected"], list(game.STATIONS))
+        self.assertIsNotNone(coll.get("postOverview"))
+        self.assertEqual(len(after["saleBatches"]), 4)
+        self.assertEqual(after["stations"], {})
+        self.assertEqual(len(rb_coll.clicks_made()), 4)
+        self.assertEqual(rb_coll.keys_pressed(), ["space"] * 4)
+
+        # 2. Lv.1 workbench scan stops on page 3 (Lv.2 解锁) in 4 pages instead of 11, then hits 7.62x39mm PS on page 0.
+        scan = {"stationLevel": 1}
+        rb_scan = self._replay(frames[37:42] + [frames[41], frames[38], frames[52]])
+        with use_backend(rb_scan):
+            miss = game.click_item_by_ocr_text("5.7x28mm HT", recipe_scan=scan)
+            self.assertFalse(miss["found"])
+            self.assertEqual(miss["reason"], "recipe_not_found")
+            self.assertTrue(miss["bottomDetected"])
+            self.assertEqual(len(miss["attempts"]), 4)
+            self.assertNotIn(game._normalize_ocr_match_text("45-70 Govt FMJ"), scan["matches"])
+            self.assertIn(game._normalize_ocr_match_text("7.62x39mm PS"), scan["matches"])
+
+            hit = game.click_item_by_ocr_text("7.62x39mm PS", recipe_scan=scan)
+            self.assertTrue(hit["found"])
+            self.assertTrue(hit["clicked"])
+            self.assertEqual(len(hit["attempts"]), 1)
+
+        # 3. Real mixed-channel multi-material fill-confirm popup (燃油 军需处 22,975 + 角磨机*2 交易行 8,142 = 31,117).
+        fill_frame = frames[57]
+        rb_fill = self._replay([fill_frame])
+        materials = [
+            {"itemName": "角磨机", "itemID": "15020010021", "count": 2, "perPrice": 4071},
+            {"itemName": "燃油", "itemID": "15020010028", "count": 1, "perPrice": 22975},
+        ]
+        candidate = {
+            "station": "workbench",
+            "itemName": "7.62x39mm PS",
+            "requiredLevel": 1,
+            "materials": materials,
+            "economics": {"outputQuantity": 180, "durationSeconds": 27000},
+            "validUntil": (datetime.now(CHINA) + timedelta(hours=1)).isoformat(),
+        }
+        with use_backend(rb_fill):
+            img_fill = game._load_screenshot(str(fill_frame))
+            cost = rapidocr_reader.read_rapidocr_value(img_fill, game.GAME_ID, "fill_confirm_cost")
+            self.assertTrue(cost["success"])
+            self.assertEqual(cost["value"], 31117.0)
+            crop = img_fill.crop((int(img_fill.width * 0.30), int(img_fill.height * 0.22),
+                                  int(img_fill.width * 0.80), int(img_fill.height * 0.64)))
+            words = game.read_rapidocr_items(crop)["items"]
+            shortages = daily_strategy.parse_fill_rows(words, materials, 31117, crop.width)
+            self.assertEqual(shortages, {"燃油": 1, "角磨机": 2})
+            workbench_catalog.check_fill(words, candidate, cost["value"], crop_size=crop.size)
 
 
 if __name__ == "__main__":
