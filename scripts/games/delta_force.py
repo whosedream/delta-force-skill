@@ -3276,6 +3276,43 @@ def collect_station_if_complete(station_name: str, background: bool = False, ens
                            idleSlot=None, reason="reward_overlay_detected", screenshotPath=post_path)
         else:
             idle = check_teqinchu_idle_slot(station_name=station_name, screenshot_path=post_path, ocr=post_ocr)
+            if (
+                clicked
+                and not idle.get("success")
+                and _popup_safety_veto(post_image, prefetched_items) != "system_or_combat"
+            ):
+                # Reward overlay fade-in (e.g. [Space] 继续 visible before "获得奖励")
+                # or server collect latency can still be settling at 0.8s. Re-capture
+                # once; never weaken _is_reward_overlay or repeat the collection click.
+                time.sleep(0.8)
+                settled_path = take_screenshot(WINDOW_TITLE)
+                settled_image = _load_screenshot(settled_path)
+                settled_ocr = read_rapidocr_items(settled_image)
+                settled_items = settled_ocr.get("items", [])
+                if any("仓库空间不足" in _normalize_ocr_match_text(item["text"]) for item in settled_items):
+                    steps.append(_result(
+                        "read_collection_title",
+                        reason="warehouse_full",
+                        ocrTexts=[item["text"] for item in settled_items],
+                        screenshotPath=settled_path,
+                    ))
+                    return _result(
+                        "collect_station",
+                        station=station_name,
+                        complete=True,
+                        collected=False,
+                        reason="warehouse_full",
+                        steps=steps,
+                        screenshotPath=settled_path,
+                    )
+                prefetched_items = settled_items
+                if _is_reward_overlay(settled_image, settled_items):
+                    idle = _result("check_teqinchu_idle", success=False, idleSlotFound=False,
+                                   idleSlot=None, reason="reward_overlay_detected", screenshotPath=settled_path)
+                else:
+                    idle = check_teqinchu_idle_slot(
+                        station_name=station_name, screenshot_path=settled_path, ocr=settled_ocr
+                    )
     else:
         idle = check_teqinchu_idle_slot(station_name=station_name)
     steps.append(idle)

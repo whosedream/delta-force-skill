@@ -147,6 +147,105 @@ class CollectionBlockerTests(unittest.TestCase):
         self.assertEqual(result.get('warehouseFull'), ['armor_bench'])
         self.assertEqual(result.get('reason'), 'warehouse_full')
 
+    def _run_post_click_settle_case(self, first_items, settled_items, *, ov_after=None, idle_after=None):
+        image = Image.new('RGB', (1920, 1080))
+        ov_before = {
+            'success': True, 'cnuid': TEST_UID, 'screenshotPath': 'ov0.png',
+            'stationLevels': {'armor_bench': 1},
+            'ocr': {'items': [{'text': '防具台', 'box': {'x': 583, 'y': 617}},
+                              {'text': 'GIR野战胸挂', 'box': {'x': 542, 'y': 709}}]},
+        }
+        ov_next = ov_after or {
+            'success': True, 'cnuid': TEST_UID, 'screenshotPath': 'post_space.png',
+            'stationLevels': {'armor_bench': 1},
+            'ocr': {'items': [{'text': '防具台', 'box': {'x': 583, 'y': 617}},
+                              {'text': '空闲中', 'box': {'x': 634, 'y': 799}}]},
+        }
+        idle_returns = [{'success': False, 'screenshotPath': 'post_click.png'}]
+        if idle_after is not None:
+            idle_returns.append(idle_after)
+        else:
+            idle_returns.append({'success': True, 'screenshotPath': 'post_space.png'})
+        ocr_calls = [{'items': first_items}]
+        if settled_items is not None:
+            ocr_calls.append({'items': settled_items})
+        with game.production_account(TEST_UID), patch.multiple(game,
+            _load_production_state=Mock(return_value={'stations': {'armor_bench': {
+                'itemName': 'GIR野战胸挂', 'outputQuantity': 1}}}),
+            take_screenshot=Mock(side_effect=['post_click.png', 'settled.png', 'post_space.png']),
+            _load_screenshot=Mock(return_value=image),
+            check_teqinchu_overview=Mock(return_value=ov_next),
+            check_station_complete=Mock(return_value={'stationButton': {'x': 583, 'y': 617},
+                'complete': True, 'screenshotPath': 'ov0.png'}),
+            _station_due_for_collect=Mock(return_value=(True, {})),
+            click=Mock(return_value=True),
+            read_rapidocr_items=Mock(side_effect=ocr_calls),
+            check_teqinchu_idle_slot=Mock(side_effect=idle_returns),
+            press_key=Mock(return_value=True),
+            _record_collected_production=Mock(),
+        ), patch.object(game.time, 'sleep'):
+            result = game.collect_station_if_complete('armor_bench', ensure_window=False, overview=ov_before)
+            return result, {
+                'take_screenshot': game.take_screenshot.call_count,
+                'read_rapidocr_items': game.read_rapidocr_items.call_count,
+                'click': game.click.call_count,
+                'press_key': [c.args[0] for c in game.press_key.call_args_list],
+                'recorded': list(game._record_collected_production.call_args_list),
+            }
+
+    def test_mid_fade_in_reward_overlay_settles_once_and_collects(self):
+        # Round 109 screenshot_20261216_043536_613.png: [Space] 继续 visible while 获得奖励 fades in.
+        fading = [
+            {'text': f'CN UID:{TEST_UID}_202612160435', 'box': {'x': 183, 'y': 15}},
+            {'text': 'L', 'box': {'x': 831, 'y': 249}},
+            {'text': '继续', 'box': {'x': 977, 'y': 1032}},
+        ]
+        settled = [
+            {'text': '获得奖励', 'box': {'x': 958, 'y': 251}},
+            {'text': '继续', 'box': {'x': 977, 'y': 1032}},
+        ]
+        result, counts = self._run_post_click_settle_case(fading, settled)
+        self.assertTrue(result['collected'])
+        self.assertEqual(counts['click'], 1)
+        self.assertEqual(counts['press_key'], ['space'])
+        self.assertEqual(counts['take_screenshot'], 3)  # post_click + settled + post_space
+        self.assertEqual(counts['read_rapidocr_items'], 2)  # post_click + settled (reused)
+        self.assertEqual(len(counts['recorded']), 1)
+        self.assertEqual(counts['recorded'][0].args, ('armor_bench',))
+        self.assertEqual(counts['recorded'][0].kwargs, {'identity_verified': True})
+
+    def test_prompt_only_screen_still_refuses_space_after_settle_recheck(self):
+        prompt_only = [{'text': '继续', 'box': {'x': 977, 'y': 1032}}]
+        result, counts = self._run_post_click_settle_case(
+            prompt_only, prompt_only,
+            idle_after={'success': False, 'screenshotPath': 'settled.png'},
+        )
+        self.assertFalse(result['collected'])
+        self.assertEqual(result['reason'], 'unsafe_not_in_lobby')
+        self.assertEqual(result['screenshotPath'], 'settled.png')
+        self.assertEqual(counts['press_key'], [])
+        self.assertEqual(counts['recorded'], [])
+
+    def test_system_or_combat_post_click_stops_immediately_without_settle_recheck(self):
+        combat = [{'text': '确认支付', 'box': {'x': 960, 'y': 800}}]
+        result, counts = self._run_post_click_settle_case(combat, None)
+        self.assertFalse(result['collected'])
+        self.assertEqual(result['reason'], 'unsafe_not_in_lobby')
+        self.assertEqual(counts['take_screenshot'], 1)
+        self.assertEqual(counts['read_rapidocr_items'], 1)
+        self.assertEqual(counts['press_key'], [])
+        self.assertEqual(counts['recorded'], [])
+
+    def test_late_warehouse_full_notice_on_settle_recheck_stops_safely(self):
+        fading = [{'text': '继续', 'box': {'x': 977, 'y': 1032}}]
+        full = [{'text': '仓库空间不足', 'box': {'x': 960, 'y': 180}}]
+        result, counts = self._run_post_click_settle_case(fading, full)
+        self.assertFalse(result['collected'])
+        self.assertEqual(result['reason'], 'warehouse_full')
+        self.assertEqual(result['screenshotPath'], 'settled.png')
+        self.assertEqual(counts['press_key'], [])
+        self.assertEqual(counts['recorded'], [])
+
 
 class WarehouseRecoveryTests(unittest.TestCase):
     def setUp(self):
