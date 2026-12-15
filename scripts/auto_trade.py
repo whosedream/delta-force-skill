@@ -1,6 +1,7 @@
 """Verified menu navigation for manufactured-item listings."""
 
 import json
+import re
 import time
 
 import numpy as np
@@ -106,6 +107,113 @@ def inventory_scroll_position(image):
     return int(thumb[0]) // 3, int(thumb[-1]) // 3
 
 
+_CJK_RE = re.compile(r"[\u4e00-\u9fff]")
+_METRIC_AMMO_RE = re.compile(r"^(\d+(?:\.\d+)?\s*[x×]\s*\d+r?)\s*(?:mm)?\s+(.+)$", re.IGNORECASE)
+_IMPERIAL_AMMO_RE = re.compile(r"^\.?(\d+(?:\.\d+)?)\s+(?:acp|ae|magnum|blk)\s+(.+)$", re.IGNORECASE)
+MAX_PREVIEW_MISMATCHES = 8
+
+
+def _parse_ammo_caliber(item_name):
+    normalize = game._normalize_sale_item_text
+    text = (item_name or "").strip()
+    match = _IMPERIAL_AMMO_RE.match(text)
+    if match:
+        return normalize(match.group(1)), normalize(match.group(2))
+    match = _METRIC_AMMO_RE.match(text)
+    if match:
+        return normalize(match.group(1)), normalize(match.group(2))
+    return None, None
+
+
+def _is_ordered_subsequence(needle, haystack):
+    it = iter(haystack)
+    return all(ch in it for ch in needle)
+
+
+def _caption_match_rank(item_name, text):
+    """Rank how a possibly-truncated sell-grid tile caption matches target item_name.
+
+    Returns 0 (exact), 1 (prefix), 2 (substring/suffix), 3 (ordered abbreviation),
+    or None. Grid captions are ONLY used to open the listing preview modal; the
+    opened modal still enforces exact full-title identity before any listing.
+    """
+    normalize = game._normalize_sale_item_text
+    target = normalize(item_name)
+    caption = normalize((text or "").rstrip(".…,，"))
+    if not target or not caption:
+        return None
+    if caption == target:
+        return 0
+    if caption.isdigit():
+        return None
+    caliber, _ = _parse_ammo_caliber(item_name)
+    if caliber and caption in (caliber, caliber + "mm"):
+        return None
+    if len(caption) >= 3 and target.startswith(caption):
+        return 1
+    min_sub = 3 if _CJK_RE.search(caption) else 4
+    if len(caption) >= min_sub and caption in target:
+        return 2
+    if (
+        len(caption) >= 4
+        and len(caption) * 2 >= len(target)
+        and caption[:2] == target[:2]
+        and _is_ordered_subsequence(caption, target)
+    ):
+        return 3
+    return None
+
+
+def _caliber_text_matches(caliber, text):
+    if not caliber:
+        return False
+    norm = game._normalize_sale_item_text((text or "").rstrip(".…,，"))
+    return norm in (caliber, caliber + "mm")
+
+
+def _ammo_two_line_match(item_name, item, items, cell_width):
+    caliber, variant = _parse_ammo_caliber(item_name)
+    if not caliber or not variant or not _caliber_text_matches(caliber, item.get("text")):
+        return False
+    box = item.get("box") or {}
+    if "x" not in box or "y" not in box:
+        return False
+    normalize = game._normalize_sale_item_text
+    item_col = int(box["x"] / cell_width)
+    for part in items:
+        if part is item:
+            continue
+        pbox = part.get("box") or {}
+        if "x" not in pbox or "y" not in pbox:
+            continue
+        dy = pbox["y"] - box["y"]
+        if not (0 < dy < cell_width * 0.45):
+            continue
+        if int(pbox["x"] / cell_width) != item_col and abs(pbox["x"] - box["x"]) > cell_width * 0.65:
+            continue
+        pnorm = normalize((part.get("text") or "").rstrip(".…,，"))
+        if len(pnorm) >= 2 and not pnorm.isdigit() and (variant.startswith(pnorm) or pnorm.startswith(variant)):
+            return True
+    return False
+
+
+def _merged_line_may_match(item_name, text):
+    if _caption_match_rank(item_name, text) is not None:
+        return True
+    normalize = game._normalize_sale_item_text
+    target = normalize(item_name)
+    line_norm = normalize(text)
+    if len(target) >= 3 and target[:3] in line_norm:
+        return True
+    caliber, _ = _parse_ammo_caliber(item_name)
+    if caliber and caliber in line_norm:
+        return True
+    for chunk in re.split(r"\s+", (text or "").strip()):
+        if chunk and _caption_match_rank(item_name, chunk) is not None:
+            return True
+    return False
+
+
 class InventoryScan:
     """One round's inventory pages; invalidated as soon as a listing changes stock."""
     def __init__(self):
@@ -119,13 +227,13 @@ class InventoryScan:
         self.position, self.signature = page, signature
 
     def locate(self, name):
-        normalize = game._normalize_sale_item_text
-        target = normalize(name)
+        caliber, _ = _parse_ammo_caliber(name)
         for page, data in self.pages.items():
             for item in data['items']:
-                caption = normalize(item['text'].rstrip('.…'))
-                if (len(caption) >= 3 and target.startswith(caption)) or (
-                        name.startswith('.45 ACP ') and item['text'].strip() in ('.45', '45')):
+                text = item.get('text') or ''
+                if (_caption_match_rank(name, text) is not None
+                        or _caliber_text_matches(caliber, text)
+                        or _merged_line_may_match(name, text)):
                     return page
         return None
 
@@ -163,12 +271,24 @@ def open_sale_dialog(item_name, quantity, *, scan=None):
     seen = set()
     normalized = game._normalize_sale_item_text
     target = normalized(item_name)
+    caliber, ammo_variant = _parse_ammo_caliber(item_name)
+    tried_cells_by_sig = {}
+    preview_mismatches = 0
+    last_mismatch = None
     for page in range(first_page, 30):
         from scripts.round_runtime import count
         count('inventoryPages')
+        signature = None
         for attempt in range(3):
             path = game.take_screenshot(game.WINDOW_TITLE)
             image = game._load_screenshot(path)
+            if seen:
+                signature = inventory_scroll_position(image)
+                if signature in seen:
+                    if scan is not None:
+                        scan.complete = True
+                    items = None
+                    break
             left, top = int(image.width * 0.643), int(image.height * 0.15)
             inventory = image.crop((left, top, int(image.width * 0.947), int(image.height * 0.917)))
             cached = scan.pages.get(page) if scan is not None else None
@@ -183,7 +303,10 @@ def open_sale_dialog(item_name, quantity, *, scan=None):
             if attempt == 2:
                 raise InventorySelectionError(f"出售库存连续三次未识别到文字，未上架：{item_name}；截图：{path}")
             time.sleep(0.6)
-        signature = inventory_scroll_position(image)
+        if items is None:
+            break
+        if signature is None:
+            signature = inventory_scroll_position(image)
         if signature in seen:
             if scan is not None:
                 scan.complete = True
@@ -193,12 +316,18 @@ def open_sale_dialog(item_name, quantity, *, scan=None):
         # matching lines at the nine visible grid columns, then read them again.
         cell_width = inventory.width / 9
         split_items = []
-        ammo_variant = normalized(item_name.removeprefix(".45 ACP ")) if item_name.startswith(".45 ACP ") else None
         for item in items:
             box = item["box"]
-            small_ammo_label = (ammo_variant is not None and item["text"].strip() in (".45", "45")
-                and not any(normalized(part["text"]).startswith(ammo_variant) for part in items))
-            if not small_ammo_label and (target[:3] not in normalized(item["text"]) or box["width"] <= cell_width):
+            small_ammo_label = (
+                caliber is not None and ammo_variant is not None
+                and _caliber_text_matches(caliber, item["text"])
+                and not _ammo_two_line_match(item_name, item, items, cell_width)
+            )
+            if not small_ammo_label and (
+                box.get("width", 0) <= cell_width * 1.15
+                or not all(k in box for k in ("left", "right", "top", "bottom"))
+                or not _merged_line_may_match(item_name, item["text"])
+            ):
                 continue
             for column in range(int(box["left"] / cell_width), min(9, int(box["right"] / cell_width) + 1)):
                 x0, x1 = round(column * cell_width), round((column + 1) * cell_width)
@@ -214,15 +343,27 @@ def open_sale_dialog(item_name, quantity, *, scan=None):
         if scan is not None:
             scan.remember(page, signature, list(items))
         print(f"查找待售物品 {item_name}：库存第 {page + 1} 页", flush=True)
+        tried_cells = tried_cells_by_sig.setdefault(signature, set())
+        best_by_cell = {}
         for item in items:
-            caption = normalized(item["text"].rstrip(".…"))
-            # .45 ACP rounds render the calibre and variant on separate lines.
-            ammo_caption = (ammo_variant is not None and item["text"].strip() in (".45", "45")
-                and any(normalized(part["text"]).startswith(ammo_variant)
-                        and int(part["box"]["x"] / cell_width) == int(item["box"]["x"] / cell_width)
-                        and 0 < part["box"]["y"] - item["box"]["y"] < cell_width * .4 for part in items))
-            if caption != target and not (len(caption) >= 3 and target.startswith(caption)) and not ammo_caption:
+            rank = _caption_match_rank(item_name, item.get("text"))
+            if rank is None and _ammo_two_line_match(item_name, item, items, cell_width):
+                rank = 1
+            if rank is None:
                 continue
+            box = item["box"]
+            cell = (int(box["x"] / cell_width), int(box["y"] / cell_width))
+            if cell in tried_cells:
+                continue
+            prev = best_by_cell.get(cell)
+            if prev is None or rank < prev[0]:
+                best_by_cell[cell] = (rank, item)
+        candidates = sorted(
+            best_by_cell.items(),
+            key=lambda entry: (entry[1][0], entry[1][1]["box"]["y"], entry[1][1]["box"]["x"]),
+        )
+        for cell, (_, item) in candidates:
+            tried_cells.add(cell)
             box = item["box"]
             # Click the item body below the caption rather than its hover label.
             if not game._click_client_point((left + int(box["x"]), top + int(box["y"] + cell_width * 0.4))):
@@ -254,14 +395,26 @@ def open_sale_dialog(item_name, quantity, *, scan=None):
                 if type(quote.get("maxQuantity")) is not int or quote["maxQuantity"] <= 0:
                     raise RuntimeError("无法识别当前物品堆叠的可售数量。")
                 return set_sale_quantity(quote, item_name, min(quantity, quote["maxQuantity"]))
+            if quote.get("itemTitle") is None:
+                game.press_key("esc")
+                time.sleep(0.5)
+                raise InventorySelectionError(
+                    f"库存候选与完整名称不一致，未上架：{item_name}；详情识别：{quote.get('itemTitle')!r}")
+            # A truncated grid caption opened a different item's preview dialog.
+            # Close the preview without listing and continue trying remaining tiles.
+            last_mismatch = quote.get("itemTitle")
+            preview_mismatches += 1
             game.press_key("esc")
             time.sleep(0.5)
-            # Reopen/observe on the next cycle instead of reusing stale positions.
-            raise InventorySelectionError(
-                f"库存候选与完整名称不一致，未上架：{item_name}；详情识别：{quote.get('itemTitle')!r}")
+            if preview_mismatches >= MAX_PREVIEW_MISMATCHES:
+                raise InventorySelectionError(
+                    f"库存候选与完整名称不一致，未上架：{item_name}；详情识别：{last_mismatch!r}")
         if not game.scroll(*scroll_point, game.WINDOW_TITLE, wheel_delta=720):
             raise RuntimeError("无法滚动出售库存。")
         time.sleep(0.6)
+    if last_mismatch is not None:
+        raise InventorySelectionError(
+            f"库存候选与完整名称不一致，未上架：{item_name}；详情识别：{last_mismatch!r}")
     raise InventorySelectionError(f"出售库存中未找到 {item_name}，未上架。")
 
 

@@ -39,6 +39,7 @@ EXPECTED_SESSIONS = {
     "20261215_003352_192586": ("20261215_003418_888307.json", 15),
     "20261215_004531_254553": ("20261215_004817_287666.json", 30),
     "20261215_130857_885646": ("20261215_131316_222483.json", 62),
+    "20261215_152519_490015": ("20261215_152824_660279.json", 116),
 }
 
 
@@ -67,7 +68,7 @@ class ReplayCorpusTests(unittest.TestCase):
             self.assertEqual(len(self.sessions[name]), expected_count)
 
         total_frames = sum(len(self.sessions[k]) for k in EXPECTED_SESSIONS)
-        self.assertEqual(total_frames, 428)
+        self.assertEqual(total_frames, 544)
 
         from types import SimpleNamespace
         seen_cnuids = set()
@@ -500,6 +501,62 @@ class ReplayCorpusTests(unittest.TestCase):
             shortages = daily_strategy.parse_fill_rows(words, materials, 31117, crop.width)
             self.assertEqual(shortages, {"燃油": 1, "角磨机": 2})
             workbench_catalog.check_fill(words, candidate, cost["value"], crop_size=crop.size)
+
+    def test_12_session_105_four_station_sync_listing_and_truncated_sell_grid(self):
+        from scripts import auto_trade
+
+        daily = _load_daily("20261215_152824_660279.json")
+        frames = self.sessions["20261215_152519_490015"]
+        self.assertEqual(len(frames), 116)
+        uid = daily["cnuid"]
+
+        # 1. Frame 0 (3D base) classifies as base_entry via enlarged Tab crop; Frame 92 shows all 4 stations producing.
+        rb_nav = self._replay([frames[0], frames[92], frames[99], frames[100], frames[105]])
+        with use_backend(rb_nav):
+            img0 = game._load_screenshot(str(frames[0]))
+            self.assertEqual(game.classify_navigation_screen(img0, game.read_rapidocr_items(img0)["items"]), "base_entry")
+
+            ov92 = game.check_teqinchu_overview(str(frames[92]))
+            self.assertTrue(ov92["success"])
+            self.assertEqual(ov92["cnuid"], uid)
+            self.assertEqual(ov92["stationLevels"], dict.fromkeys(game.STATIONS, 1))
+            rem92 = game.read_teqinchu_overview_remaining_times(screenshot_path=str(frames[92]), ocr=ov92["ocr"])
+            self.assertEqual(rem92["stations"]["tech_center"]["text"], "08:58:54")
+            self.assertEqual(rem92["stations"]["workbench"]["text"], "07:29:18")
+            self.assertEqual(rem92["stations"]["pharmacy_station"]["text"], "17:59:35")
+            self.assertEqual(rem92["stations"]["armor_bench"]["text"], "11:59:54")
+
+            # 2. Frame 99/100: real listing detail & confirmation for 骨架狙击枪托.
+            rb_sale = self._replay([frames[99], frames[100]])
+            with use_backend(rb_sale):
+                detail = game.read_market_sale_detail_state()
+                self.assertTrue(detail["success"])
+                self.assertEqual(detail["itemTitle"], "骨架狙击枪托")
+                self.assertEqual(detail["lowestPrice"], 50363)
+                self.assertEqual(detail["expectedIncome"], 43765)
+                overview = game.read_market_sale_overview_state()
+                self.assertTrue(overview["success"])
+                self.assertTrue(any("骨架狙击枪托已成功上架" in t for t in overview["ocrTexts"]))
+
+            # 3. Frame 105: real sell inventory grid matches truncated captions (战斗兴奋剂 / 多用途增高 / 4.6x30+Subsonic / 7.62x39+PS)
+            # without false-matching unrelated items.
+            img105 = game._load_screenshot(str(frames[105]))
+            left, top = int(img105.width * 0.643), int(img105.height * 0.15)
+            inv = img105.crop((left, top, int(img105.width * 0.947), int(img105.height * 0.917)))
+            inv_items = game.read_rapidocr_items(inv)["items"]
+            cw = inv.width / 9
+
+            def _has_match(name):
+                return any(
+                    auto_trade._caption_match_rank(name, it.get("text")) is not None
+                    or auto_trade._ammo_two_line_match(name, it, inv_items, cw)
+                    for it in inv_items
+                )
+
+            for present in ("OE2战斗兴奋剂", "多用途战术增高架", "4.6x30mm Subsonic SX", "7.62x39mm PS", "GN 久战重型夜视头盔"):
+                self.assertTrue(_has_match(present), f"Expected truncated sell-grid match for {present}")
+            for absent in ("全景红点瞄准镜", "GIR野战胸挂", "4.6x30mm FMJ SX"):
+                self.assertFalse(_has_match(absent), f"Unexpected false match for {absent}")
 
 
 if __name__ == "__main__":
