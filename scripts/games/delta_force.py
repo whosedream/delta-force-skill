@@ -1090,6 +1090,18 @@ def classify_navigation_screen(image, items):
         return 'pre_lobby'
     if 'Tab' in joined and '开始游戏' in joined:
         return 'base_entry'
+    if hasattr(image, 'crop') and any(
+        '开始游戏' in i['text']
+        and image.width * .40 <= i.get('box', {}).get('x', -1) <= image.width * .62
+        and i.get('box', {}).get('y', -1) >= image.height * .86
+        for i in items
+    ):
+        prompt = image.crop((int(image.width * .43), int(image.height * .87),
+                             int(image.width * .58), int(image.height * .96)))
+        prompt_texts = _ocr_texts(prompt.resize((prompt.width * 3, prompt.height * 3)))
+        if (any(text.strip().lower() == 'tab' for text in prompt_texts)
+                and any('开始游戏' in text for text in prompt_texts)):
+            return 'base_entry'
     return 'unknown'
 
 

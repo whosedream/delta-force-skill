@@ -188,4 +188,19 @@ class BaseEntryTests(unittest.TestCase):
             self.assertFalse(game.check_game_safe_for_automation()['safe'])
             game.click_text_by_ocr.assert_not_called()
 
+    def test_classify_navigation_screen_uses_enlarged_tab_crop_for_base_entry(self):
+        image = Image.new('RGB', (1920, 1080))
+        base_items = [
+            {'text': 'CN UID:111111111111_202612151518', 'box': {'x': 183, 'y': 15}},
+            {'text': '开始游戏', 'box': {'x': 973, 'y': 987}},
+        ]
+        with patch.object(game, '_ocr_texts', return_value=['Tab', '开始游戏']) as ocr:
+            self.assertEqual(game.classify_navigation_screen(image, base_items), 'base_entry')
+            ocr.assert_called_once()
+        with patch.object(game, '_ocr_texts', return_value=['开始游戏']):
+            self.assertEqual(game.classify_navigation_screen(image, base_items), 'unknown')
+        combat_items = base_items + [{'text': '退出战局', 'box': {'x': 500, 'y': 500}}]
+        with patch.object(game, '_ocr_texts', side_effect=AssertionError('combat must veto before crop')):
+            self.assertEqual(game.classify_navigation_screen(image, combat_items), 'unsafe')
+
 if __name__=='__main__':unittest.main()
