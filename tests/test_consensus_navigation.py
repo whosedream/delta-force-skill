@@ -23,6 +23,9 @@ SELECTED_RECIPE = RECIPE_FILTERS + [item('参考价格', 219, 689)] + RECIPE_BAC
 ACTIVE_RECIPE = SELECTED_RECIPE + [item('剩余时间 08:59:58', 700, 1600), item('中止', 950, 1700)]
 FILL_LIST = [item('一键补齐清单', 152, 960), item('LED灯管', 380, 800),
              item('Esc', 943, 1375), item('返回', 942, 1419)]
+SELL_MODAL = [item('上架物品', 251, 449), item('在售最低价', 339, 501),
+              item('出售数量：1/2', 521, 1165), item('预期收入：', 697, 1240),
+              item('Esc', 944, 937), item('返回', 941, 972)]
 
 
 class VerifiedRecoveryTests(unittest.TestCase):
@@ -73,6 +76,32 @@ class VerifiedRecoveryTests(unittest.TestCase):
         self.assertTrue(result['safe'])
         self.assertEqual([c.args for c in keys.call_args_list], [('esc',), ('esc',)])
         clicks.assert_called_once()
+
+    def test_nested_sell_modal_returns_through_market_with_two_escapes(self):
+        self.assertEqual(game.classify_navigation_screen(Image.new('RGB', (1920, 1080)), SELL_MODAL), 'market')
+        result, keys, clicks, safe = self.replay([SELL_MODAL, MARKET, LOBBY])
+        self.assertTrue(result['safe'])
+        self.assertEqual([c.args for c in keys.call_args_list], [('esc',), ('esc',)])
+        clicks.assert_called_once()
+        safe.assert_called_once()
+
+    def test_sell_modal_requires_price_markers_back_and_no_combat_markers(self):
+        incomplete = [
+            [item('上架物品', 251, 449), item('Esc', 944, 937), item('返回', 941, 972)],
+            [item('上架物品', 251, 449), item('在售最低价', 339, 501)],
+        ]
+        for frame in incomplete:
+            with self.subTest(frame=frame):
+                self.assertEqual(game.classify_navigation_screen(Image.new('RGB', (1920, 1080)), frame), 'unknown')
+        for marker in game.POPUP_COMBAT_MARKERS:
+            with self.subTest(marker=marker):
+                unsafe = SELL_MODAL + [item(marker, 500)]
+                self.assertEqual(game.classify_navigation_screen(Image.new('RGB', (1920, 1080)), unsafe), 'unsafe')
+                result, keys, clicks, safe = self.replay([unsafe])
+                self.assertFalse(result['safe'])
+                keys.assert_not_called()
+                clicks.assert_not_called()
+                safe.assert_not_called()
 
     def test_unknown_combat_or_non_top_tab_labels_never_send_input(self):
         for frame in (COMBAT, [item('特勤处', 500), item('仓库', 600)],

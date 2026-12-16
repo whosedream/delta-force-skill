@@ -418,6 +418,12 @@ def open_sale_dialog(item_name, quantity, *, scan=None):
     raise InventorySelectionError(f"出售库存中未找到 {item_name}，未上架。")
 
 
+def close_sale_dialog():
+    """Dismiss an open listing modal after a non-submitting quote check."""
+    game.press_key("esc")
+    time.sleep(0.5)
+
+
 def return_to_manufacturing():
     safe = game.ensure_manufacturing()
     if not safe['safe']:

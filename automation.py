@@ -54,7 +54,7 @@ def next_delay(state, interval_minutes, now, elapsed_seconds=0):
 
 
 def sell_batch(batch_id, *, preview=False, rule=None, scan=None):
-    from scripts.auto_trade import open_sale_dialog
+    from scripts.auto_trade import close_sale_dialog, open_sale_dialog
 
     state = game._load_production_state()
     batch = state["saleBatches"][batch_id]
@@ -71,6 +71,7 @@ def sell_batch(batch_id, *, preview=False, rule=None, scan=None):
     options = {"item_name": batch["itemName"], "quantity": quantity, "minimum_unit_price": minimum}
     if (type(quote.get("usedSlots")) is int and type(quote.get("maxSlots")) is int
             and quote["usedSlots"] > quote["maxSlots"]):
+        close_sale_dialog()
         return {"batchId": batch_id, "status": "waiting_slots", "quote": quote}
     # Validate identity, quantity and readable income even if price is too low.
     checked = sale_test.validate_quote(quote, {**options, "minimum_unit_price": 1})
@@ -81,8 +82,10 @@ def sell_batch(batch_id, *, preview=False, rule=None, scan=None):
         if type(quote.get('lowestPrice')) is not int:
             raise ValueError('无法读取当前上架单价，禁止以税后收入替代分位比较')
         if quote['lowestPrice'] < rule['grossFloor']:
+            close_sale_dialog()
             return {'batchId': batch_id, 'status': 'waiting_price', 'quote': quote, 'rule': rule}
     if checked["expectedIncome"] < required_income:
+        close_sale_dialog()
         return {"batchId": batch_id, "status": "waiting_price", "quote": quote,
                 "minimumNetUnitPrice": minimum, 'minimumNetIncome': required_income}
     sale_test.validate_quote(quote, options)
@@ -106,6 +109,7 @@ def sell_batch(batch_id, *, preview=False, rule=None, scan=None):
         batch["status"] = "needs_review"
     game._save_production_state(state)
     if result.get("reason") == "sale_quote_changed":
+        close_sale_dialog()
         return {"batchId": batch_id, "status": "waiting_quote", "result": result}
     if not result["success"]:
         raise RuntimeError(f"上架未完成或结果不明：{result.get('reason')}。请检查交易行及批次记录。")

@@ -213,6 +213,7 @@ class ScheduledSaleTests(unittest.TestCase):
             result = automation.sell_batch('batch', rule={'minimumNetUnitPrice': 1, 'grossFloor': 100})
             self.assertEqual(result['status'], 'waiting_price')
             sell.assert_not_called()
+            self.close_mock.assert_called_once_with()
 
     def test_aged_batch_can_sell_below_original_estimate(self):
         self.quote['expectedIncome'] = 40000
@@ -271,12 +272,16 @@ class ScheduledSaleTests(unittest.TestCase):
         self.open_patch = patch.object(auto_trade, "open_sale_dialog", return_value=self.quote)
         self.open_patch.start()
         self.addCleanup(self.open_patch.stop)
+        self.close_patch = patch.object(auto_trade, "close_sale_dialog")
+        self.close_mock = self.close_patch.start()
+        self.addCleanup(self.close_patch.stop)
 
     def test_low_price_waits_without_submission(self):
         self.quote["expectedIncome"] = 41846
         with patch.object(game, "sell_market_selected_item") as sell:
             self.assertEqual(automation.sell_batch("batch")["status"], "waiting_price")
         sell.assert_not_called()
+        self.close_mock.assert_called_once_with()
         self.assertEqual(game._load_production_state()["saleBatches"]["batch"]["status"], "pending")
 
     def test_full_slots_wait_without_submission(self):
@@ -284,6 +289,7 @@ class ScheduledSaleTests(unittest.TestCase):
         with patch.object(game, "sell_market_selected_item") as sell:
             self.assertEqual(automation.sell_batch("batch")["status"], "waiting_slots")
         sell.assert_not_called()
+        self.close_mock.assert_called_once_with()
 
     def test_identity_and_quantity_mismatch_never_submit(self):
         for field, value in (("itemTitle", "M2"), ("currentQuantity", 6)):
@@ -350,7 +356,15 @@ class ScheduledSaleTests(unittest.TestCase):
     def test_quote_change_waits_without_marking_inventory_as_listed(self):
         with patch.object(game, "sell_market_selected_item", return_value={"success": False, "reason": "sale_quote_changed"}):
             self.assertEqual(automation.sell_batch("batch")["status"], "waiting_quote")
+        self.close_mock.assert_called_once_with()
         self.assertEqual(game._load_production_state()["saleBatches"]["batch"]["status"], "pending")
+
+    def test_listed_and_preview_do_not_dismiss_dialog(self):
+        self.assertEqual(automation.sell_batch("batch", preview=True)["status"], "preview")
+        self.close_mock.assert_not_called()
+        with patch.object(game, "sell_market_selected_item", return_value={"success": True}):
+            self.assertEqual(automation.sell_batch("batch")["status"], "listed")
+        self.close_mock.assert_not_called()
 
 
 class CollectionAndNavigationTests(unittest.TestCase):

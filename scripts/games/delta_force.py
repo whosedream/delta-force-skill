@@ -1082,13 +1082,15 @@ def classify_navigation_screen(image, items):
         return 'lobby'
     back = re.search(r'Esc', bottom, re.IGNORECASE) and '返回' in bottom
     market_tabs = {i['text'].strip().lstrip('①') for i in items if i['box']['y'] < image.height * .20}
-    if back and len(market_tabs & {'购买', '出售', '交易记录'}) >= 2:
+    modal_bottom = ''.join(i['text'] for i in items if i.get('box', {}).get('y', image.height) > image.height * .82)
+    modal_back = bool(re.search(r'Esc', modal_bottom, re.IGNORECASE) and '返回' in modal_bottom)
+    if (back and len(market_tabs & {'购买', '出售', '交易记录'}) >= 2) or (
+            modal_back and '上架物品' in texts
+            and any(t in text for text in texts for t in ('在售最低价', '预期收入', '出售数量'))):
         return 'market'
     recipe_filters = {re.sub(r'\s+', '', i['text']) for i in items
                       if i.get('box', {}).get('y', image.height) < image.height * .20
                       and i.get('box', {}).get('x', image.width) < image.width * .30}
-    modal_bottom = ''.join(i['text'] for i in items if i.get('box', {}).get('y', image.height) > image.height * .82)
-    modal_back = bool(re.search(r'Esc', modal_bottom, re.IGNORECASE) and '返回' in modal_bottom)
     if (back and any(t in text for text in texts for t in ('请放入生产图纸', '已解锁'))) or (
             back and len(recipe_filters & {'价格', '品质', '全部类型'}) >= 2
             and any(t in text for text in texts for t in ('参考价格', '剩余时间', '键补齐', '中止', '领取'))) or (
