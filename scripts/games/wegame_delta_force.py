@@ -190,22 +190,28 @@ def _activate_hwnd(hwnd: int) -> bool:
 
 
 def _capture_hwnd(hwnd: int):
-    if not _activate_hwnd(hwnd):
-        raise RuntimeError("启动器未能切到前台，停止识别和点击。")
-    left, top, right, bottom = win32gui.GetWindowRect(hwnd)
-    work = win32api.GetMonitorInfo(win32api.MonitorFromWindow(hwnd, win32con.MONITOR_DEFAULTTONEAREST))['Work']
-    width, height = right - left, bottom - top
-    if width > work[2] - work[0] or height > work[3] - work[1]:
-        raise RuntimeError('启动器窗口大于显示器工作区，无法完整截图；请缩小窗口。')
-    x = max(work[0], min(left, work[2] - width))
-    y = max(work[1], min(top, work[3] - height))
-    if (x, y) != (left, top):
-        from scripts.device_activity import assert_input_allowed
-        assert_input_allowed()
-        win32gui.SetWindowPos(hwnd, 0, x, y, 0, 0,
-                             win32con.SWP_NOSIZE | win32con.SWP_NOZORDER | win32con.SWP_NOACTIVATE)
-        time.sleep(.2)
-    rect = get_window_client_rect_dwm(hwnd)
+    import pywintypes
+    try:
+        if not _activate_hwnd(hwnd):
+            raise RuntimeError("启动器未能切到前台，停止识别和点击。")
+        left, top, right, bottom = win32gui.GetWindowRect(hwnd)
+        work = win32api.GetMonitorInfo(win32api.MonitorFromWindow(hwnd, win32con.MONITOR_DEFAULTTONEAREST))['Work']
+        width, height = right - left, bottom - top
+        if width > work[2] - work[0] or height > work[3] - work[1]:
+            raise RuntimeError('启动器窗口大于显示器工作区，无法完整截图；请缩小窗口。')
+        x = max(work[0], min(left, work[2] - width))
+        y = max(work[1], min(top, work[3] - height))
+        if (x, y) != (left, top):
+            from scripts.device_activity import assert_input_allowed
+            assert_input_allowed()
+            win32gui.SetWindowPos(hwnd, 0, x, y, 0, 0,
+                                 win32con.SWP_NOSIZE | win32con.SWP_NOZORDER | win32con.SWP_NOACTIVATE)
+            time.sleep(.2)
+        rect = get_window_client_rect_dwm(hwnd)
+    except pywintypes.error as exc:
+        if exc.winerror in (6, 1400):
+            return None, None
+        raise
     if not rect:
         return None, None
     return capture_screen_rect(rect), rect

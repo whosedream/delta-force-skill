@@ -86,6 +86,20 @@ class DesktopRuntimeTests(unittest.TestCase):
                 launcher._capture_hwnd(1)
         capture.assert_not_called()
 
+    def test_stale_launcher_hwnd_returns_none_while_other_winerrors_raise(self):
+        import pywintypes
+        for code in (6, 1400):
+            with self.subTest(winerror=code), \
+                 patch.object(launcher, "_activate_hwnd",
+                              side_effect=pywintypes.error(code, "SetForegroundWindow", "invalid handle")), \
+                 patch.object(launcher, "capture_screen_rect") as capture:
+                self.assertEqual(launcher._capture_hwnd(1), (None, None))
+                capture.assert_not_called()
+        with patch.object(launcher, "_activate_hwnd",
+                          side_effect=pywintypes.error(5, "SetForegroundWindow", "access denied")):
+            with self.assertRaises(pywintypes.error):
+                launcher._capture_hwnd(1)
+
     def setUp(self):
         permit = patch('scripts.device_activity.require_permission')
         permit.start()
