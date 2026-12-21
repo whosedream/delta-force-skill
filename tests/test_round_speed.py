@@ -240,3 +240,47 @@ class RoundSpeedTests(unittest.TestCase):
             # Real click_collect_button_if_visible ran full 1920x1080 OCR ONCE and collect_station reused it.
             game.read_rapidocr_items.assert_called_once()
             self.assertEqual(game.read_rapidocr_items.call_args.args[0].size, (1920, 1080))
+
+    def test_dml_pads_3x_startup_crops_to_warm_overview_shape(self):
+        from scripts import rapidocr_reader
+        seen_shapes = []
+        class FakeOut:
+            txts = ['Tab', '开始游戏']
+            scores = [0.99, 0.99]
+            boxes = [[[10, 10], [50, 10], [50, 30], [10, 30]], [[60, 10], [140, 10], [140, 30], [60, 30]]]
+        def fake_engine(arr, use_cls=False):
+            seen_shapes.append((arr.shape[1], arr.shape[0]))
+            return FakeOut()
+        with patch.object(rapidocr_reader, '_get_engine', return_value=fake_engine), \
+             patch.object(rapidocr_reader, '_dml_active', True):
+            rapidocr_reader.read_rapidocr_items(Image.new('RGB', (864, 291)))
+            rapidocr_reader.read_rapidocr_items(Image.new('RGB', (864, 228)))
+            rapidocr_reader.read_rapidocr_items(Image.new('RGB', (400, 120)))
+        self.assertEqual(seen_shapes, [(864, 1080), (864, 1080), (400, 120)])
+        seen_shapes.clear()
+        with patch.object(rapidocr_reader, '_get_engine', return_value=fake_engine), \
+             patch.object(rapidocr_reader, '_dml_active', False):
+            rapidocr_reader.read_rapidocr_items(Image.new('RGB', (864, 291)))
+        self.assertEqual(seen_shapes, [(864, 291)])
+
+    def test_safe_check_reuses_lobby_entry_teqinchu_box_without_redundant_ocr(self):
+        lobby_entry = {
+            'success': True,
+            'lobbyOcrItems': [
+                {'text': '开始游戏', 'box': {'x': 191, 'y': 55}},
+                {'text': '特勤处', 'box': {'x': 838, 'y': 55}},
+            ],
+            'lobbyImageSize': [1920, 1080],
+        }
+        ov_after = {'success': True, 'cnuid': TEST_UID, 'screenshotPath': 'ov.png'}
+        with patch.multiple(game,
+            check_teqinchu_overview=Mock(side_effect=[{'success': False, 'screenshotPath': 'base.png', 'ocr': {}}, ov_after]),
+            check_teqinchu_idle_slot=Mock(return_value={'success': False}),
+            enter_game_by_tab_prompt=Mock(return_value=lobby_entry),
+            detect_text_by_ocr=Mock(side_effect=AssertionError('must reuse lobbyOcrItems')),
+            click_text_by_ocr=Mock(side_effect=AssertionError('must click lobbyOcrItems box directly')),
+            click=Mock(return_value=True),
+        ), patch.object(game.time, 'sleep'):
+            res = game.check_game_safe_for_automation()
+            game.click.assert_called_once_with(838, 55, game.WINDOW_TITLE)
+        self.assertTrue(res['safe'])

@@ -273,6 +273,8 @@ def enter_game_by_tab_prompt(*, popup_guard=None) -> Dict:
             ocrTexts=texts,
             hasTab=has_tab,
             hasStartGame=has_start_game,
+            lobbyOcrItems=items,
+            lobbyImageSize=list(before_image.size),
         )
     evidence = items or [{'text': text} for text in texts]
     veto = _popup_safety_veto(before_image, evidence)
@@ -344,7 +346,8 @@ def enter_game_by_tab_prompt(*, popup_guard=None) -> Dict:
     time.sleep(1.0)
     after_path = take_screenshot(WINDOW_TITLE)
     after_image = _load_screenshot(after_path)
-    after_texts = _ocr_texts(after_image)
+    after_items = []
+    after_texts = _ocr_texts(after_image, items_out=after_items)
     reached_lobby = _texts_have_lobby_markers(after_texts)
     prompt_still_visible = (
         not reached_lobby
@@ -363,6 +366,7 @@ def enter_game_by_tab_prompt(*, popup_guard=None) -> Dict:
         reachedLobby=reached_lobby,
         lobbyMarkers=["特勤处", "交易行", "仓库"],
         promptStillVisible=prompt_still_visible,
+        **({"lobbyOcrItems": after_items, "lobbyImageSize": list(after_image.size)} if reached_lobby else {}),
         **frame_evidence,
     )
 
@@ -1212,15 +1216,44 @@ def check_game_safe_for_automation() -> Dict:
         if not recovery_started:
             break
         time.sleep(2)
-    teqinchu_entry = detect_text_by_ocr("特勤处")
-    best_teqinchu_entry = teqinchu_entry.get("bestMatch") or {}
-    if not teqinchu_entry.get("found") or best_teqinchu_entry.get("matchType") != "exact":
-        teqinchu_entry = detect_text_by_ocr("进入特勤处")
-    if not teqinchu_entry.get("found"):
-        teqinchu_entry = detect_button("teqinchu", threshold=0.95)
+    lobby_items = lobby_entry.get("lobbyOcrItems") if lobby_entry.get("success") else None
+    lobby_size = lobby_entry.get("lobbyImageSize") if lobby_entry.get("success") else None
+    lobby_teqinchu = None
+    if isinstance(lobby_items, list) and isinstance(lobby_size, (list, tuple)) and len(lobby_size) == 2:
+        matches = [
+            item for item in lobby_items
+            if item.get("text", "").strip() == "特勤处"
+            and isinstance(item.get("box"), dict)
+            and "x" in item["box"] and "y" in item["box"]
+            and item["box"]["y"] < lobby_size[1] * 0.12
+        ]
+        if len(matches) == 1:
+            lobby_teqinchu = matches[0]["box"]
+    if lobby_teqinchu is not None:
+        teqinchu_entry = {
+            "found": True,
+            "bestMatch": {**lobby_teqinchu, "matchType": "exact", "normalizedText": "特勤处"},
+            "source": "lobby_entry_ocr",
+        }
+        entry_click = {
+            "clicked": bool(click(int(lobby_teqinchu["x"]), int(lobby_teqinchu["y"]), WINDOW_TITLE)),
+            "text": "特勤处",
+            "x": int(lobby_teqinchu["x"]),
+            "y": int(lobby_teqinchu["y"]),
+            "source": "lobby_entry_ocr",
+        }
+    else:
+        teqinchu_entry = detect_text_by_ocr("特勤处")
+        best_teqinchu_entry = teqinchu_entry.get("bestMatch") or {}
+        if not teqinchu_entry.get("found") or best_teqinchu_entry.get("matchType") != "exact":
+            teqinchu_entry = detect_text_by_ocr("进入特勤处")
+        if not teqinchu_entry.get("found"):
+            teqinchu_entry = detect_button("teqinchu", threshold=0.95)
+        entry_click = None
     if teqinchu_entry.get("found"):
-        entry_text = "进入特勤处" if (teqinchu_entry.get("bestMatch") or {}).get("normalizedText") == "进入特勤处" else "特勤处"
-        entry_click = click_text_by_ocr(entry_text)
+        if entry_click is None:
+            entry_text = "进入特勤处" if (teqinchu_entry.get("bestMatch") or {}).get("normalizedText") == "进入特勤处" else "特勤处"
+            entry_click = click_text_by_ocr(entry_text)
         if not entry_click.get("clicked"):
             entry_click = click_button("teqinchu")
         time.sleep(0.8)

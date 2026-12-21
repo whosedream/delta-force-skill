@@ -11,10 +11,15 @@ from PIL import Image
 ROOT_DIR = Path(__file__).resolve().parent.parent
 ASSETS_DIR = ROOT_DIR / "games"
 _ocr_engine = None
+_dml_active = False
+_DML_WARM_PAD_SHAPES = {
+    (864, 291): (864, 1080),
+    (864, 228): (864, 1080),
+}
 
 
 def _get_engine():
-    global _ocr_engine
+    global _ocr_engine, _dml_active
     if _ocr_engine is None:
         from rapidocr import RapidOCR
 
@@ -27,10 +32,12 @@ def _get_engine():
         if provider == "dml":
             try:
                 _ocr_engine = RapidOCR(params={**params, "EngineConfig.onnxruntime.use_dml": True})
+                _dml_active = True
                 return _ocr_engine
             except Exception as exc:
                 print(f"[rapidocr] DirectML 初始化失败，回退 CPU：{exc}", flush=True)
         # Leave CPU capacity for the running game; each OCR model owns a pool.
+        _dml_active = False
         _ocr_engine = RapidOCR(params=params)
     return _ocr_engine
 
@@ -135,6 +142,13 @@ def read_rapidocr_items(screenshot: Image.Image) -> Dict:
         return backend.read_rapidocr_items(screenshot)
     image = screenshot.convert("RGB")
     engine = _get_engine()
+    if _dml_active and image.size in _DML_WARM_PAD_SHAPES:
+        # Reuse the already-warm overview DirectML shape (864x1080) for 3x startup
+        # crops to avoid a 20-35s DirectML graph compile on contended 3D Base GPU.
+        # Pasting at (0, 0) preserves all OCR bounding-box coordinates verbatim.
+        padded = Image.new("RGB", _DML_WARM_PAD_SHAPES[image.size], (0, 0, 0))
+        padded.paste(image, (0, 0))
+        image = padded
     # Game UI text is upright; the orientation classifier can flip numeric
     # prices upside down and turn a valid total into another number.
     output = engine(np.array(image), use_cls=False)
