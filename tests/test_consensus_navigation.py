@@ -191,6 +191,25 @@ class StationRecipeNavigationTests(unittest.TestCase):
         clicks.assert_called_once()
         safe.assert_called_once()
 
+    def test_post_escape_mid_fade_in_reobserves_once_without_extra_escape(self):
+        # Exact Round 122 screenshot_20261222_124927_401.png pattern: 3D right backdrop
+        # rendered before left station cards fade in.
+        fading = [item('回', 418, 1432), item('1.营疗部门', 631, 874), item('研发部门', 952, 1457)]
+        result, keys, clicks, safe = self.replay([ACTIVE_RECIPE, fading, LOBBY])
+        self.assertTrue(result['safe'])
+        keys.assert_called_once_with('esc')
+        clicks.assert_called_once()
+        safe.assert_called_once()
+
+    def test_post_escape_mid_fade_in_still_unknown_stops_without_extra_escape(self):
+        fading = [item('回', 418, 1432), item('研发部门', 952, 1457)]
+        result, keys, clicks, safe = self.replay([ACTIVE_RECIPE, fading, [item('未知', 500)]])
+        self.assertFalse(result['safe'])
+        self.assertEqual(result['reason'], 'unsafe_not_in_lobby')
+        keys.assert_called_once_with('esc')
+        clicks.assert_not_called()
+        safe.assert_not_called()
+
     def test_filters_and_back_without_detail_evidence_stay_unknown(self):
         frame = RECIPE_FILTERS + RECIPE_BACK
         self.assertEqual(game.classify_navigation_screen(Image.new('RGB', (1920, 1080)), frame), 'unknown')

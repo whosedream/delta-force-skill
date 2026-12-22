@@ -1186,6 +1186,26 @@ def ensure_manufacturing(background=False) -> Dict:
         if overview.get('success'):
             return _result('ensure_manufacturing', safe=True, overview=overview, steps=steps)
         kind = classify_navigation_screen(image, ocr['items'])
+        if (
+            escapes >= 1
+            and kind == 'unknown'
+            and not any(
+                i.get('box', {}).get('x', 0) < image.width * .45
+                or i.get('box', {}).get('y', image.height) < image.height * .14
+                for i in ocr.get('items', [])
+            )
+        ):
+            # Esc from a verified recipe/market page can capture the 3D base
+            # backdrop mid-fade-in before the left overview UI cards render.
+            # Re-observe once without sending any additional input.
+            time.sleep(.8)
+            path = take_screenshot(WINDOW_TITLE)
+            image = _load_screenshot(path)
+            ocr = read_rapidocr_items(image)
+            overview = check_teqinchu_overview(screenshot_path=path, ocr=ocr)
+            if overview.get('success'):
+                return _result('ensure_manufacturing', safe=True, overview=overview, steps=steps)
+            kind = classify_navigation_screen(image, ocr['items'])
         steps.append({'screen': kind, 'screenshotPath': path})
         if escapes == 0 and kind == 'pre_lobby':
             return _result('ensure_manufacturing', safe=False, reason='pre_lobby_startup',
