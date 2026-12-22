@@ -115,7 +115,15 @@ def prepare(plan, state, now=None):
                 embedded[item['itemName']] = item.get('priceCurve', {})
     ledger = state.get('accounts', {}).get(state.get('lastCnuid'), {}) if 'accounts' in state else state
     batches = ledger.get('saleBatches', {})
-    names = set(embedded) | {b['itemName'] for b in batches.values() if b['status'] == 'pending'}
+    stations = ledger.get('stations', {})
+    collect_horizon = now + timedelta(minutes=10)
+    due_items = {
+        item['itemName'] for item in stations.values()
+        if item.get('itemName')
+        and (not item.get('nextCollectAt')
+             or datetime.fromisoformat(item['nextCollectAt']).replace(tzinfo=CHINA) <= collect_horizon)
+    }
+    names = set(embedded) | {b['itemName'] for b in batches.values() if b['status'] == 'pending'} | due_items
     for name in sorted(names):
         try:
             if embedded.get(name):

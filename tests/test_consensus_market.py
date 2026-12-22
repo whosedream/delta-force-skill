@@ -78,6 +78,35 @@ class MultilevelPreparationTests(unittest.TestCase):
         self.assertEqual(requested, {'output1', 'output2', 'output3', 'last_pending'})
         self.assertEqual(set(prepared['plan']['plansByLevel']), {'1', '2', '3'})
 
+    def test_prewarms_due_and_imminent_station_outputs_for_last_account_only(self):
+        now = datetime.now(price_trends.CHINA).replace(second=0, microsecond=0)
+        plan = {'selected': [recipe(1)], 'skipped': []}
+        state = {
+            'accounts': {
+                UID: {
+                    'stations': {
+                        'workbench': {'itemName': 'due_ammo', 'nextCollectAt': (now - timedelta(minutes=5)).replace(tzinfo=None).isoformat()},
+                        'tech_center': {'itemName': 'soon_scope', 'nextCollectAt': (now + timedelta(minutes=8)).replace(tzinfo=None).isoformat()},
+                        'armor_bench': {'itemName': 'later_helmet', 'nextCollectAt': (now + timedelta(hours=4)).replace(tzinfo=None).isoformat()},
+                    },
+                    'saleBatches': {},
+                },
+                OTHER: {
+                    'stations': {
+                        'workbench': {'itemName': 'other_due_ammo', 'nextCollectAt': (now - timedelta(minutes=5)).replace(tzinfo=None).isoformat()},
+                    },
+                    'saleBatches': {},
+                },
+            },
+            'lastCnuid': UID,
+        }
+        with patch.object(daily_strategy, 'fetch_curves', side_effect=lambda names, *a, **k: {n: band() for n in names}) as curves:
+            prepared = daily_strategy.prepare(plan, state, now)
+        requested = {name for c in curves.call_args_list for name in c.args[0]}
+        self.assertEqual(requested, {'output1', 'due_ammo', 'soon_scope'})
+        self.assertEqual(prepared['dueStations'], ['workbench'])
+        self.assertTrue(prepared['gameRequired'])
+
     def test_entrypoint_prepares_before_any_game_input(self):
         with patch.object(game, '_load_production_state', return_value={'accounts': {}, 'lastCnuid': None}), \
              patch.object(production, 'read_settings', return_value={}), \
