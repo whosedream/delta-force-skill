@@ -509,6 +509,20 @@ class CollectionAndNavigationTests(unittest.TestCase):
              patch.object(auto_trade.time, "sleep"):
             self.assertEqual(auto_trade.open_sale_overview(), (image, overview, "overview.png"))
 
+    def test_sale_overview_reuses_current_sale_tab_without_redundant_click(self):
+        image = Image.new("RGB", (1920, 1080))
+        already_sale = [
+            {"text": "出售", "box": {"x": 310, "y": 110}},
+            {"text": "上架数量 1/9", "box": {"x": 140, "y": 155}},
+            {"text": "请选择要上架的道具", "box": {"x": 1240, "y": 155}},
+        ]
+        with patch.object(auto_trade, "open_market", return_value=(image, already_sale, "already.png")), \
+             patch.object(auto_trade, "click_unique") as click, \
+             patch.object(auto_trade, "read_screen") as read:
+            self.assertEqual(auto_trade.open_sale_overview(), (image, already_sale, "already.png"))
+        click.assert_not_called()
+        read.assert_not_called()
+
     def test_two_line_ammo_caption_still_requires_exact_dialog_identity(self):
         image = Image.new("RGB", (2560, 1600))
         items = [{"text": text, "box": {"x": 30, "y": y, "width": 35}}

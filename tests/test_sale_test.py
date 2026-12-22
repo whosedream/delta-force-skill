@@ -198,6 +198,27 @@ class SaleGuardTests(unittest.TestCase):
             if expected:
                 self.assertEqual(result["confirmationMethod"], "overview")
 
+    def test_confirmed_listing_skips_redundant_post_click_detail_ocr(self):
+        overview = {
+            "listingCountText": ".45 ACP Super\n上架数量8/15\n查看\n下架",
+            "hasListingControls": True,
+            "usedSlots": 8,
+            "maxSlots": 15,
+            "ocrTexts": [".45 ACP Super已成功上架,售卖结果会以邮件通知"],
+            "screenshotPath": "after_overview.png",
+        }
+        with patch.object(game, "read_market_sale_detail_state", side_effect=[self.quote]) as detail, \
+             patch.object(game, "_load_screenshot", return_value=object()), \
+             patch.object(game, "read_rapidocr_items", return_value={"items": [
+                 {"text": "上架", "box": {"x": 100, "y": 100}}]}), \
+             patch.object(game, "read_market_sale_overview_state", return_value=overview), \
+             patch.object(game, "_click_client_point", return_value=True), \
+             patch.object(game.time, "sleep"):
+            result = game.sell_market_selected_item(self.options["item_name"], expected_quote=self.quote, button_text="上架")
+        self.assertTrue(result["success"])
+        self.assertEqual(result["confirmationMethod"], "success_notice")
+        self.assertEqual(detail.call_count, 1)
+
 
 if __name__ == "__main__":
     unittest.main()

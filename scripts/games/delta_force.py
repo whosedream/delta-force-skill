@@ -4500,8 +4500,6 @@ def sell_market_selected_item(item_name: Optional[str] = None, background: bool 
 
     after = read_market_sale_overview_state()
     steps.append(after)
-    after_detail = read_market_sale_detail_state()
-    steps.append(after_detail)
 
     before_title = before.get("itemTitle") or ""
     after_text = after.get("listingCountText") or ""
@@ -4525,6 +4523,10 @@ def sell_market_selected_item(item_name: Optional[str] = None, background: bool 
             and after["maxSlots"] - after["usedSlots"] == before["maxSlots"] - before["usedSlots"])
     before_quantity = before.get("currentQuantity")
     before_max_quantity = before.get("maxQuantity")
+    after_detail = {}
+    if not (success_notice or overview_confirmed):
+        after_detail = read_market_sale_detail_state()
+        steps.append(after_detail)
     after_max_quantity = after_detail.get("maxQuantity")
     inventory_decreased = (
         clicked

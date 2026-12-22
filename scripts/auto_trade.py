@@ -51,7 +51,9 @@ def open_market():
 
 
 def open_sale_overview():
-    image, items, _ = open_market()
+    image, items, path = open_market()
+    if any("请选择要上架的道具" in item["text"] for item in items):
+        return image, items, path
     click_unique("出售", items, top_only=True, image=image)
     for attempt in range(5):
         image, items, path = read_screen(top_only=True)
