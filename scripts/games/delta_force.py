@@ -193,6 +193,31 @@ def _popup_safety_veto(image, items):
     return None
 
 
+def _match_optional_anticheat_trial_cancel(image, items):
+    """Match only the optional trial pre-boot anti-cheat invite and return its 取消 button (never 安装)."""
+    positioned = [i for i in items if i.get('box') and 'x' in i['box'] and 'y' in i['box']]
+    if not positioned:
+        return None
+    joined = ''.join(re.sub(r'\s+', '', i['text']) for i in items)
+    if any(marker in joined for marker in POPUP_COMBAT_MARKERS + POPUP_SYSTEM_MARKERS
+           if marker != '退出游戏'):
+        return None
+    if '安装反作弊预启动模式' not in joined or '试运营阶段' not in joined:
+        return None
+    modal_footer = ''.join(i['text'] for i in positioned if i['box']['y'] > image.height * .82)
+    if not (re.search('esc', modal_footer, re.IGNORECASE) and '返回' in modal_footer):
+        return None
+    cancel_buttons = [i for i in positioned if re.sub(r'\s+', '', i['text']) == '取消']
+    if len(cancel_buttons) != 1:
+        return None
+    return {'action': 'click', 'reason': 'popup_closed', 'box': cancel_buttons[0]['box'], 'text': cancel_buttons[0]['text']}
+
+
+def _is_lobby_side_drawer(texts) -> bool:
+    labels = {re.sub(r'\s+', '', t) for t in texts}
+    return {'进入特勤处', '客服', '设置', '退出游戏'} <= labels
+
+
 def _detect_structural_popup_dismiss(image, items):
     if _popup_safety_veto(image, items):
         return None
@@ -211,15 +236,9 @@ def _detect_structural_popup_dismiss(image, items):
                           and i['box']['y'] > image.height * .88)
     if re.search('esc', left_footer, re.IGNORECASE) and any(t in left_footer for t in ('关闭', '跳过')):
         return {'action': 'esc', 'reason': 'popup_escaped'}
-    modal_footer = ''.join(i['text'] for i in positioned if i['box']['y'] > image.height * .82)
-    if (
-        '安装反作弊预启动模式' in joined
-        and '试运营阶段' in joined
-        and any(re.sub(r'\s+', '', i['text']) == '取消' for i in positioned)
-        and re.search('esc', modal_footer, re.IGNORECASE)
-        and '返回' in modal_footer
-    ):
-        return {'action': 'esc', 'reason': 'popup_escaped'}
+    anticheat_cancel = _match_optional_anticheat_trial_cancel(image, items)
+    if anticheat_cancel is not None:
+        return anticheat_cancel
     neutral = {'关闭', '跳过', '我知道了', '暂不', '暂不前往', '暂不参与', '以后再说', '关闭弹窗'}
     blacklist = ('购买', '上架', '支付', '兑换', '前往', '参与', '领取', '获取', '充值', '抽奖', '开始', '退出', '放弃', '确定', '确认')
     buttons = [i for i in positioned if re.sub(r'\s+', '', i['text']).strip('✕×X[]') in neutral
@@ -266,7 +285,19 @@ def enter_game_by_tab_prompt(*, popup_guard=None) -> Dict:
            if marker not in ('离开特勤处', '退出游戏')):
         return _result('enter_game_by_tab_prompt', success=False, reason='popup_safety_veto',
                        ocrTexts=texts, screenshotPath=before_path, **frame_evidence)
-    if "离开特勤处" in texts and "退出游戏" in texts:
+    anticheat_cancel = _match_optional_anticheat_trial_cancel(before_image, items)
+    if anticheat_cancel is not None:
+        if popup_guard is not None:
+            popup_guard(before_image, texts)
+        if not activate_window(WINDOW_TITLE):
+            return _result('enter_game_by_tab_prompt', success=False, reason='game_activation_failed', **frame_evidence)
+        box = anticheat_cancel['box']
+        sent = click(int(box['x']), int(box['y']), WINDOW_TITLE, background=False)
+        time.sleep(0.8)
+        return _result('enter_game_by_tab_prompt', success=False, reason=anticheat_cancel['reason'],
+                       dismissed=bool(sent), popupAction='click', clicked=sent,
+                       screenshotPath=before_path, ocrTexts=texts, **frame_evidence)
+    if ("离开特勤处" in texts and "退出游戏" in texts) or _is_lobby_side_drawer(texts):
         if not activate_window(WINDOW_TITLE):
             return _result("enter_game_by_tab_prompt", success=False, reason="game_activation_failed", **frame_evidence)
         pressed = press_key("esc")
@@ -1114,7 +1145,10 @@ def classify_navigation_screen(image, items):
     joined = ''.join(texts)
     mode_select = ('烽火地带' in joined and '前往游玩' in joined) or (
         len(set(top) & {'常驻', '精选', '战役'}) >= 2 and ('选择' in texts or '烽火地带' in joined))
-    if mode_select or _detect_structural_popup_dismiss(image, items) is not None or '与三角洲行动网络断开' in joined:
+    if (mode_select or _detect_structural_popup_dismiss(image, items) is not None
+            or _match_optional_anticheat_trial_cancel(image, items) is not None
+            or _is_lobby_side_drawer(texts)
+            or '与三角洲行动网络断开' in joined):
         return 'pre_lobby'
     if 'Tab' in joined and '开始游戏' in joined:
         return 'base_entry'

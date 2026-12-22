@@ -59,7 +59,7 @@ class GenericPopupTests(unittest.TestCase):
                 _, keys, clicks = self.enter(items)
                 keys.assert_not_called()
 
-    def test_optional_anticheat_preboot_trial_modal_escapes_without_clicking_install(self):
+    def test_optional_anticheat_preboot_trial_modal_clicks_cancel_without_clicking_install(self):
         modal = [
             word('安装反作弊预启动模式', 684, 295),
             word('目前处于试运营阶段，诚邀您提前安装', 937, 466),
@@ -68,11 +68,22 @@ class GenericPopupTests(unittest.TestCase):
             word('Esc', 935, 943),
             word('返回', 972, 942),
         ]
-        result, keys, clicks = self.enter(modal)
-        self.assertEqual(result['reason'], 'popup_escaped')
+        for extra in ([], [word('进入特勤处', 200, 840), word('客服', 200, 900), word('设置', 200, 950), word('退出游戏', 200, 1000)]):
+            with self.subTest(drawer=bool(extra)):
+                frame = modal + extra
+                result, keys, clicks = self.enter(frame)
+                self.assertEqual(result['reason'], 'popup_closed')
+                clicks.assert_called_once_with(801, 702, game.WINDOW_TITLE, background=False)
+                keys.assert_not_called()
+                self.assertEqual(game.classify_navigation_screen(self.image, frame), 'pre_lobby')
+
+    def test_lobby_side_drawer_dismisses_with_escape(self):
+        drawer = [word('进入特勤处', 200, 840), word('客服', 200, 900), word('设置', 200, 950), word('退出游戏', 200, 1000)]
+        result, keys, clicks = self.enter(drawer)
+        self.assertEqual(result['reason'], 'base_pause_dismissed')
         keys.assert_called_once_with('esc')
         clicks.assert_not_called()
-        self.assertEqual(game.classify_navigation_screen(self.image, modal), 'pre_lobby')
+        self.assertEqual(game.classify_navigation_screen(self.image, drawer), 'pre_lobby')
 
     def test_anticheat_modal_without_trial_or_cancel_or_with_security_veto_never_sends_input(self):
         base = [
