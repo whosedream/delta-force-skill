@@ -166,6 +166,38 @@ class SaleGuardTests(unittest.TestCase):
             if expected:
                 self.assertEqual(result["confirmationMethod"], "success_notice")
 
+    def test_caliber_ctc_duplicate_x_confirms_exact_listing_overview_without_loosening_variant(self):
+        quote = {**self.quote, "itemTitle": "7.62×39mm PS", "currentQuantity": 180,
+                 "maxQuantity": 300, "expectedIncome": 74469, "usedSlots": 1, "maxSlots": 9}
+        self.assertEqual(game._normalize_market_item_text("7.62×x39mm PS"), game._normalize_sale_item_text("7.62×39mm PS"))
+        self.assertEqual(game._normalize_market_item_text("4.6x×30mm Subsonic SX"), game._normalize_sale_item_text("4.6x30mm Subsonic SX"))
+        self.assertNotEqual(game._normalize_market_item_text("7.62×x39mm BP"), game._normalize_sale_item_text("7.62×39mm PS"))
+        self.assertEqual(game._normalize_market_item_text("XX测试"), "xx测试")
+
+        for overview_title, used_slots, expected in (
+            ("7.62×x39mm PS", 1, True),
+            ("7.62×x39mm PS", 0, False),
+            ("7.62×x39mm BP", 1, False),
+        ):
+            overview = {
+                "listingCountText": f"上架数量{used_slots}/9\n7.62x39m可mPS已成功上架\n{overview_title}\nx180\n查看\n下架",
+                "hasListingControls": True,
+                "usedSlots": used_slots,
+                "maxSlots": 9,
+                "ocrTexts": ["7.62x39m可mPS已成功上架", overview_title, "查看", "下架"],
+            }
+            with patch.object(game, "read_market_sale_detail_state", side_effect=[quote, {}]), \
+                 patch.object(game, "_load_screenshot", return_value=object()), \
+                 patch.object(game, "read_rapidocr_items", return_value={"items": [
+                     {"text": "上架", "box": {"x": 1310, "y": 748}}]}), \
+                 patch.object(game, "read_market_sale_overview_state", return_value=overview), \
+                 patch.object(game, "_click_client_point", return_value=True), \
+                 patch.object(game.time, "sleep"):
+                result = game.sell_market_selected_item("7.62x39mm PS", expected_quote=quote, button_text="上架")
+            self.assertEqual(result["success"], expected)
+            if expected:
+                self.assertEqual(result["confirmationMethod"], "overview")
+
 
 if __name__ == "__main__":
     unittest.main()

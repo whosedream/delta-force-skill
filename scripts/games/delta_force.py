@@ -3713,6 +3713,8 @@ def _normalize_market_item_text(value: str) -> str:
     }
     for src, target in replacements.items():
         text = text.replace(src, target)
+    # RapidOCR PP-OCRv6 occasionally emits both '×' and 'x' for a single caliber glyph (e.g. '7.62×x39mm PS').
+    text = re.sub(r"(?<=\d)x{2,}(?=\d)", "x", text)
     text = re.sub(r"\s+", " ", text).strip()
     compact = re.sub(r"[^0-9a-zA-Z\u4e00-\u9fff]+", "", text)
     return compact
