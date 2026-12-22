@@ -211,6 +211,15 @@ def _detect_structural_popup_dismiss(image, items):
                           and i['box']['y'] > image.height * .88)
     if re.search('esc', left_footer, re.IGNORECASE) and any(t in left_footer for t in ('关闭', '跳过')):
         return {'action': 'esc', 'reason': 'popup_escaped'}
+    modal_footer = ''.join(i['text'] for i in positioned if i['box']['y'] > image.height * .82)
+    if (
+        '安装反作弊预启动模式' in joined
+        and '试运营阶段' in joined
+        and any(re.sub(r'\s+', '', i['text']) == '取消' for i in positioned)
+        and re.search('esc', modal_footer, re.IGNORECASE)
+        and '返回' in modal_footer
+    ):
+        return {'action': 'esc', 'reason': 'popup_escaped'}
     neutral = {'关闭', '跳过', '我知道了', '暂不', '暂不前往', '暂不参与', '以后再说', '关闭弹窗'}
     blacklist = ('购买', '上架', '支付', '兑换', '前往', '参与', '领取', '获取', '充值', '抽奖', '开始', '退出', '放弃', '确定', '确认')
     buttons = [i for i in positioned if re.sub(r'\s+', '', i['text']).strip('✕×X[]') in neutral

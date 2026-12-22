@@ -58,6 +58,41 @@ class GenericPopupTests(unittest.TestCase):
                 items = [*body, word('Esc 返回', 100, 1040)]
                 _, keys, clicks = self.enter(items)
                 keys.assert_not_called()
+
+    def test_optional_anticheat_preboot_trial_modal_escapes_without_clicking_install(self):
+        modal = [
+            word('安装反作弊预启动模式', 684, 295),
+            word('目前处于试运营阶段，诚邀您提前安装', 937, 466),
+            word('取消', 801, 702),
+            word('安装', 1119, 702),
+            word('Esc', 935, 943),
+            word('返回', 972, 942),
+        ]
+        result, keys, clicks = self.enter(modal)
+        self.assertEqual(result['reason'], 'popup_escaped')
+        keys.assert_called_once_with('esc')
+        clicks.assert_not_called()
+        self.assertEqual(game.classify_navigation_screen(self.image, modal), 'pre_lobby')
+
+    def test_anticheat_modal_without_trial_or_cancel_or_with_security_veto_never_sends_input(self):
+        base = [
+            word('安装反作弊预启动模式', 684, 295),
+            word('目前处于试运营阶段，诚邀您提前安装', 937, 466),
+            word('取消', 801, 702),
+            word('安装', 1119, 702),
+            word('Esc', 935, 943),
+            word('返回', 972, 942),
+        ]
+        cases = [
+            [w for w in base if '试运营阶段' not in w['text']],
+            [w for w in base if w['text'] != '取消'],
+            base + [word('安全功能提示', 960, 200)],
+        ]
+        for items in cases:
+            with self.subTest(texts=[w['text'] for w in items]):
+                _, keys, clicks = self.enter(items)
+                keys.assert_not_called()
+                clicks.assert_not_called()
                 clicks.assert_not_called()
                 self.assertEqual(game.classify_navigation_screen(self.image, items), 'unknown')
 
