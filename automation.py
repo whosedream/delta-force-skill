@@ -11,6 +11,7 @@ from pathlib import Path
 
 import production
 import sale_test
+from scripts.app_paths import app_root
 from scripts.config import load_config
 from scripts.desktop_runtime import operation_lock
 from scripts.device_activity import ActivityMonitor, UserActive, assert_input_allowed
@@ -19,7 +20,7 @@ from scripts import daily_strategy, round_runtime
 from scripts.price_trends import CHINA
 from scripts.games import delta_force as game
 
-ROOT = Path(__file__).resolve().parent
+ROOT = app_root()
 DEFAULTS = {"interval_minutes": 30, "start_delay_minutes": 0,
             "idle_minutes": 2, "close_game_after_round": True, "defer_when_active": True,
             "round_purchase_limit": 1000000}

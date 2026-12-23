@@ -9,6 +9,7 @@ from contextlib import contextmanager
 from datetime import datetime
 from pathlib import Path
 
+from scripts.app_paths import app_root, is_frozen
 from scripts.config import load_config
 from scripts.device_activity import assert_input_allowed
 
@@ -18,11 +19,15 @@ DEFAULTS = {
 }
 
 
+def _runtime_root() -> Path:
+    return app_root() if is_frozen() else Path(__file__).resolve().parent.parent
+
+
 @contextmanager
 def operation_lock():
     """One input-producing worker per project, including separate control panels."""
     import msvcrt
-    path = Path(__file__).resolve().parent.parent / "logs" / "desktop.lock"
+    path = _runtime_root() / "logs" / "desktop.lock"
     path.parent.mkdir(parents=True, exist_ok=True)
     with path.open("a+b") as handle:
         handle.seek(0)
@@ -141,7 +146,7 @@ def ensure_game():
             print(f"使用现有启动器窗口 {hwnd}；恢复到前台后识别开始按钮。", flush=True)
 
     deadline = time.monotonic() + int(options["wait_seconds"])
-    diagnostic_path = Path(__file__).resolve().parent.parent / "logs" / "startup" / datetime.now().strftime("%Y%m%d_%H%M%S_%f")
+    diagnostic_path = _runtime_root() / "logs" / "startup" / datetime.now().strftime("%Y%m%d_%H%M%S_%f")
     diagnostic_path.mkdir(parents=True, exist_ok=True)
     next_report = 0
     last_state = "等待启动器窗口"

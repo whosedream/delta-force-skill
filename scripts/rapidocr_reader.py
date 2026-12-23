@@ -7,8 +7,9 @@ from typing import Dict, List, Optional, Tuple, Union
 import numpy as np
 from PIL import Image
 
+from scripts.app_paths import resource_root
 
-ROOT_DIR = Path(__file__).resolve().parent.parent
+ROOT_DIR = resource_root()
 ASSETS_DIR = ROOT_DIR / "games"
 _ocr_engine = None
 _dml_active = False

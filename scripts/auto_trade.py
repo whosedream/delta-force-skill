@@ -452,6 +452,7 @@ if __name__ == "__main__":
         else:
             _, items, path = open_sale_overview()
             result = {"screenshotPath": path, "texts": [item["text"] for item in items]}
-        (Path(__file__).resolve().parent.parent / "logs" / "market-navigation.json").write_text(
+        from scripts.app_paths import app_root
+        (app_root() / "logs" / "market-navigation.json").write_text(
             json.dumps(result, ensure_ascii=False, indent=2), encoding="utf-8")
         print(json.dumps(result, ensure_ascii=False), flush=True)

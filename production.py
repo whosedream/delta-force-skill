@@ -10,11 +10,12 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from urllib import parse, request
 
+from scripts.app_paths import app_root
 from scripts.config import load_config
 from scripts.swat_product_strategy import fetch_swat_product_data
 
 
-ROOT = Path(__file__).resolve().parent
+ROOT = app_root()
 API_BASE = "https://df-api.shallow.ink"
 _LAST_KKRB_FETCH = None
 PLACES = {

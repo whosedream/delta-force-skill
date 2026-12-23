@@ -7,8 +7,9 @@ import cv2
 import numpy as np
 from PIL import Image
 
+from scripts.app_paths import resource_root
 
-ROOT_DIR = Path(__file__).resolve().parent.parent
+ROOT_DIR = resource_root()
 ASSETS_DIR = ROOT_DIR / "games"
 TEMPLATE_BASE_WIDTH = 3840
 _button_configs: Dict[str, Dict] = {}

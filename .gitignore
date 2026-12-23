@@ -8,8 +8,15 @@ __pycache__/
 
 # Virtual environments
 .venv/
+.venv-build/
 venv/
 env/
+
+# Build and release artifacts
+build/
+dist/
+*.zip
+*.sha256
 
 # Local config and secrets
 .env

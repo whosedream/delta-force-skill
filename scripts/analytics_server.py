@@ -4,9 +4,10 @@ from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
 from scripts.analytics_db import get_dashboard_data
+from scripts.app_paths import resource_root
 
 
-ROOT_DIR = Path(__file__).resolve().parent.parent
+ROOT_DIR = resource_root()
 HTML_PATH = ROOT_DIR / "web" / "analytics.html"
 
 

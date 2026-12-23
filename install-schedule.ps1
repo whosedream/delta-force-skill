@@ -13,13 +13,23 @@ if ($Remove) {
     }
     return
 }
-$pythonPath = Join-Path $PSScriptRoot '.venv\Scripts\pythonw.exe'
-if (-not (Test-Path -LiteralPath $pythonPath)) { throw '请先运行 setup.ps1 创建 uv 环境。' }
-$panelPath = Join-Path $PSScriptRoot 'control_panel.py'
+$exePath = Join-Path $PSScriptRoot 'DeltaForceHelper.exe'
+if (Test-Path -LiteralPath $exePath) {
+    $execPath = $exePath
+    $logonArgs = '--login --minimized --ocr-provider dml'
+    $watchArgs = '--scheduled --minimized --ocr-provider dml'
+} else {
+    $pythonPath = Join-Path $PSScriptRoot '.venv\Scripts\pythonw.exe'
+    if (-not (Test-Path -LiteralPath $pythonPath)) { throw '请先运行 setup.ps1 创建 uv 环境，或将本脚本放在 DeltaForceHelper.exe 同目录。' }
+    $panelPath = Join-Path $PSScriptRoot 'control_panel.py'
+    $execPath = $pythonPath
+    $logonArgs = '-X utf8 "' + $panelPath + '" --login --minimized --ocr-provider dml'
+    $watchArgs = '-X utf8 "' + $panelPath + '" --scheduled --minimized --ocr-provider dml'
+}
 $principal = New-ScheduledTaskPrincipal -UserId $identity.Name -LogonType Interactive -RunLevel Highest
 $taskSettings = New-ScheduledTaskSettingsSet -MultipleInstances IgnoreNew -StartWhenAvailable -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit ([TimeSpan]::Zero)
-$logonAction = New-ScheduledTaskAction -Execute $pythonPath -Argument ('-X utf8 "' + $panelPath + '" --login --minimized') -WorkingDirectory $PSScriptRoot
-$watchAction = New-ScheduledTaskAction -Execute $pythonPath -Argument ('-X utf8 "' + $panelPath + '" --scheduled --minimized') -WorkingDirectory $PSScriptRoot
+$logonAction = New-ScheduledTaskAction -Execute $execPath -Argument $logonArgs -WorkingDirectory $PSScriptRoot
+$watchAction = New-ScheduledTaskAction -Execute $execPath -Argument $watchArgs -WorkingDirectory $PSScriptRoot
 $logonTrigger = New-ScheduledTaskTrigger -AtLogOn -User $identity.Name
 $watchTrigger = New-ScheduledTaskTrigger -Once -At (Get-Date).AddMinutes(30) -RepetitionInterval (New-TimeSpan -Minutes 30)
 Register-ScheduledTask -TaskName $taskNames[0] -Action $logonAction -Trigger $logonTrigger -Principal $principal -Settings $taskSettings -Description '登录后以工作模式启动特勤处面板。手动开启后才允许游戏操作。' -Force | Out-Null

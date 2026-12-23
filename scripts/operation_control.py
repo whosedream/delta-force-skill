@@ -11,8 +11,10 @@ import win32api
 import win32con
 import win32event
 
+from scripts.app_paths import app_root
+
 EVENT_NAME = 'Local\\DeltaAssistant-' + hashlib.sha256(
-    str(Path(__file__).resolve().parent.parent).casefold().encode('utf-8')
+    str(app_root()).casefold().encode('utf-8')
 ).hexdigest()[:24]
 
 

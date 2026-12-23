@@ -15,8 +15,9 @@ from typing import Any, Dict, List, Optional
 
 from PIL import Image
 
+from scripts.app_paths import app_root
 
-ROOT_DIR = Path(__file__).resolve().parent.parent
+ROOT_DIR = app_root()
 DEFAULT_CACHE_PATH = ROOT_DIR / "logs" / "replay_ocr_cache" / "ocr_cache.sqlite3"
 
 

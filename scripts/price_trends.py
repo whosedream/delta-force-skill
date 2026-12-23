@@ -8,11 +8,12 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from urllib import parse, request
 
+from scripts.app_paths import app_root
 from scripts.swat_product_strategy import (
     _open_browser_session, _fetch_live_built_version, _build_browser_ajax_headers,
 )
 
-ROOT = Path(__file__).resolve().parent.parent
+ROOT = app_root()
 STATE_PATH = ROOT / "logs" / "reserve_state.json"
 CURVE_CACHE_PATH = ROOT / "logs" / "price_curve_cache.json"
 REFERER = "https://www.kkrb.net/?viewpage=view%2Fmarket%2Fall_item_price_curve"

@@ -5,11 +5,12 @@ import json
 from datetime import datetime
 from pathlib import Path
 
+from scripts.app_paths import app_root
 from scripts.config import load_config
 from scripts.desktop_runtime import check_game_size, operation_lock
 from scripts.games import delta_force as game
 
-ROOT = Path(__file__).resolve().parent
+ROOT = app_root()
 
 
 def validate_quote(quote, options):
@@ -68,9 +69,13 @@ def run(submit=False):
     return result
 
 
-if __name__ == "__main__":
+def main(argv=None):
     parser = argparse.ArgumentParser(description="只预览；--submit 执行一次测试上架。")
     parser.add_argument("--submit", action="store_true")
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
     with operation_lock():
         run(args.submit)
+
+
+if __name__ == "__main__":
+    main()

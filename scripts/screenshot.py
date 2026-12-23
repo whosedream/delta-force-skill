@@ -11,6 +11,7 @@ import win32gui
 import win32ui
 from PIL import Image
 
+from scripts.app_paths import app_root
 from scripts.window import get_window_handle
 
 
@@ -24,7 +25,7 @@ except Exception:
         pass
 
 
-ROOT_DIR = Path(__file__).resolve().parent.parent
+ROOT_DIR = app_root()
 SCREENSHOTS_DIR = ROOT_DIR / "screenshots"
 SCREENSHOT_RETENTION_HOURS = 24
 SCREENSHOT_CLEANUP_INTERVAL_SECONDS = 1800

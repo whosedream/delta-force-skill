@@ -5,8 +5,9 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
+from scripts.app_paths import app_root
 
-ROOT_DIR = Path(__file__).resolve().parent.parent
+ROOT_DIR = app_root()
 DB_PATH = ROOT_DIR / "logs" / "analytics.sqlite3"
 
 

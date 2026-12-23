@@ -13,6 +13,7 @@ from datetime import datetime, timedelta
 from pathlib import Path
 from tkinter import filedialog, messagebox, scrolledtext, ttk
 
+from scripts.app_paths import app_root, is_frozen
 from scripts.config import load_config, save_config
 from scripts.desktop_runtime import DEFAULTS, validate_paths
 from scripts.device_activity import ActivityMonitor, format_takeover_event
@@ -21,7 +22,13 @@ from scripts.tray import TrayIcon
 import win32gui
 import win32process
 
-ROOT = Path(__file__).resolve().parent
+ROOT = app_root()
+
+
+def build_worker_command(args):
+    if is_frozen():
+        return [sys.executable, "--worker", *args]
+    return [sys.executable, "-u", "-X", "utf8", *args]
 STATIONS = {"tech_center": "技术中心", "workbench": "工作台",
             "pharmacy_station": "制药台", "armor_bench": "防具台"}
 
@@ -259,7 +266,7 @@ class ControlPanel(tk.Tk):
         if args[0] in ("production.py", "automation.py") and "--run" in args:
             args = [*args, "--stop-file", str(self.stop_file)]
         try:
-            self.process = subprocess.Popen([sys.executable, "-u", "-X", "utf8", *args], cwd=ROOT,
+            self.process = subprocess.Popen(build_worker_command(args), cwd=ROOT,
                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, encoding="utf-8",
                 creationflags=subprocess.CREATE_NO_WINDOW)
         except OSError as exc:
@@ -480,7 +487,7 @@ def _append_takeover_log(detail):
         pass
 
 
-if __name__ == "__main__":
+def main(argv=None):
     import argparse
     parser = argparse.ArgumentParser()
     parser.add_argument("--start-automation", action="store_true", help="兼容旧入口；仅打开面板，默认工作模式")
@@ -494,7 +501,7 @@ if __name__ == "__main__":
     pilot.add_argument('--workbench-preview', action='store_true', help='单次预约只核对工作台详情')
     pilot.add_argument('--workbench-trial', help='按已核实预览记录文件名单独试产工作台')
     parser.add_argument('--ocr-provider', choices=('cpu', 'dml'), help='显式指定 RapidOCR 后端并透传给工作子进程')
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
     if args.ocr_provider:
         os.environ['DELTA_OCR_PROVIDER'] = args.ocr_provider
     if (args.workbench_preview or args.workbench_trial) and (not args.reserve or len(args.verify_at or []) != 1):
@@ -519,3 +526,7 @@ if __name__ == "__main__":
         panel.mainloop()
     except PanelAlreadyRunning:
         print('助手已运行，请从托盘打开。')
+
+
+if __name__ == "__main__":
+    main()

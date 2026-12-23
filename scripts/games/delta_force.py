@@ -18,6 +18,7 @@ from PIL import Image
 
 from scripts import round_runtime
 from scripts.analytics_db import record_collection, record_production, record_purchase, record_redemption
+from scripts.app_paths import app_root, resource_root
 from scripts.click import click, scroll
 from scripts.config import get_api_key, get_gui_agent_config
 from scripts.gui_agent import AliyunGUIAgent
@@ -31,7 +32,7 @@ from scripts.window import activate_window, get_window_info
 
 GAME_ID = "delta-force"
 WINDOW_TITLE = "三角洲行动"
-ROOT_DIR = Path(__file__).resolve().parent.parent.parent
+ROOT_DIR = app_root()
 STATIONS = ("tech_center", "workbench", "pharmacy_station", "armor_bench")
 STATION_LABELS = {
     "tech_center": "技术中心",
@@ -42,7 +43,7 @@ STATION_LABELS = {
 ITEM_762X51MM_M62 = "762x51mm M62"
 FILL_CONFIRM_ROI = (0.40, 0.55, 0.20, 0.28)
 PRICE_CHANGE_CONFIRM_ROI = (1450 / 3840, 1350 / 2160, 1200 / 3840, 450 / 2160)
-PRODUCTION_ITEMS_PATH = ROOT_DIR / "games" / GAME_ID / "assets" / "production_items.json"
+PRODUCTION_ITEMS_PATH = resource_root() / "games" / GAME_ID / "assets" / "production_items.json"
 PRODUCTION_STATE_PATH = ROOT_DIR / "logs" / "production_state.json"
 TRADING_HOUSE_BASE_SIZE = (3840, 2160)
 TRADING_HOUSE_RESULTS_ROI = (860 / 3840, 300 / 2160, 3000 / 3840, 1160 / 2160)

@@ -7,7 +7,9 @@ from pathlib import Path
 import psutil
 import win32ts
 
-EXIT_PATH = Path(__file__).resolve().parent.parent / 'logs' / 'assistant_exit.json'
+from scripts.app_paths import app_root
+
+EXIT_PATH = app_root() / 'logs' / 'assistant_exit.json'
 
 
 def session_key():

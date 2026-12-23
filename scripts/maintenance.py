@@ -4,8 +4,9 @@ from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Dict, Iterable, List
 
+from scripts.app_paths import app_root
 
-ROOT_DIR = Path(__file__).resolve().parent.parent
+ROOT_DIR = app_root()
 LOGS_DIR = ROOT_DIR / "logs"
 DEFAULT_LOG_RETENTION_HOURS = 24
 

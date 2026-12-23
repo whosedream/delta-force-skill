@@ -6,7 +6,9 @@ from datetime import datetime, timedelta
 from pathlib import Path
 from uuid import uuid4
 
-PATH = Path(__file__).resolve().parent.parent / 'logs' / 'active_round.json'
+from scripts.app_paths import app_root
+
+PATH = app_root() / 'logs' / 'active_round.json'
 current = None
 
 

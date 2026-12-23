@@ -4,12 +4,14 @@ from pathlib import Path
 from typing import Any, Dict, Optional
 
 
+from scripts.app_paths import app_root
+
 CONFIG_FILE_NAME = "config.json"
 _config_cache: Optional[Dict[str, Any]] = None
 
 
 def project_root() -> Path:
-    return Path(__file__).resolve().parent.parent
+    return app_root()
 
 
 def _maybe_load_dotenv() -> None:

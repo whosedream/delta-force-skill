@@ -16,13 +16,14 @@ import cv2
 import numpy as np
 from PIL import ImageGrab
 
+from scripts.app_paths import app_root, resource_root
 from scripts.click import click as window_click
 from scripts.rapidocr_reader import read_rapidocr_items
 from scripts.screenshot import capture_screen_rect, capture_window, get_window_client_rect_dwm
 from scripts.window import activate_window, get_window_info
 
-ROOT_DIR = Path(__file__).resolve().parent.parent.parent
-ASSETS_DIR = ROOT_DIR / "games" / "delta-force" / "assets"
+ROOT_DIR = app_root()
+ASSETS_DIR = resource_root() / "games" / "delta-force" / "assets"
 WEGAME_EXE = Path(r"D:\WeGame\wegame.exe")
 GAME_ROOT = Path(r"D:\WeGameApps\rail_apps\DeltaForce(2001918)")
 CLIENT_EXE = GAME_ROOT / "DeltaForceClient.exe"

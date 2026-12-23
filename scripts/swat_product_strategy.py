@@ -7,11 +7,12 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional
 from urllib import parse, request
 
+from scripts.app_paths import app_root, resource_root
 from scripts.config import get_swat_product_config
 
 
-ROOT_DIR = Path(__file__).resolve().parent.parent
-MAPPING_PATH = ROOT_DIR / "games" / "delta-force" / "assets" / "swat_product_mapping.json"
+ROOT_DIR = app_root()
+MAPPING_PATH = resource_root() / "games" / "delta-force" / "assets" / "swat_product_mapping.json"
 SNAPSHOT_DIR = ROOT_DIR / "logs" / "swat_product_snapshots"
 API_URL = "https://www.kkrb.net/getSwatProductData"
 HOURLY_API_URL = "https://www.kkrb.net/getSwatProductHourlyData"
