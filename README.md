@@ -1,304 +1,70 @@
-# Delta Force Skill Minimal
+# Delta Force Helper（三角洲行动特勤处每日自动化助手 v1.0）
 
-双击 `start-control.cmd` 打开面板，默认**工作模式**。手动开启自动模式后才会运行游戏。其他应用的键鼠输入会切回工作模式，必须手动恢复。新电脑先运行 `setup.ps1`。当前仍待实机验收，见[收尾清单](specs/daily-automation/tasks.md)和[验证记录](specs/daily-automation/verification.md)。
+面向《三角洲行动》国服 Windows 客户端的本地桌面自动化工具：自动完成特勤处四台（技术中心、工作台、制药台、防具台）的**行情选品、到期领取、缺料补齐、续产开工、交易行条件上架**与**正常退出**。
 
-## 新版操作
+> **免责声明**
+>
+> 本项目及其自动化能力仅用于个人场景下减少重复性游戏负担：希望让使用者在游戏时间之外更专注生活、工作和学习，在游戏时间之内降低重复操作成本、提升正常游戏体验。
+>
+> 本项目不支持、不鼓励、也不应被用于影响游戏经济平衡、破坏公平性、批量牟利、规避游戏规则或对其他玩家体验产生负面影响的操作。使用者应自行遵守游戏服务条款、社区规则和所在地区的相关规定，并自行承担使用自动化工具带来的账号、数据和合规风险。
 
-- 日常使用电脑、阅读、视频或开会前点击“立即进入工作模式”；该操作不等整轮结束。
-- “定时制造与出售”中的“空闲等待”可设为0：手动开启后立即检查行情，不再等待2分钟。接手暂停与启动前30秒提示仍有效；修改后须重新启动任务。
-- 近期72小时行情辅助选品；领取满24小时后允许按完整材料估值判断正利润出售。旧批次缺成本不自动降门槛；每轮补料上限默认100万哈夫币。
-- 启动前30秒托盘提示；游戏操作目标300秒，240秒后不再发起新交易。超时、暂停和未完成不会算成功。
-- `uv run python automation.py --preview-strategy` 只生成策略预览。实机操作须由已开启自动模式的面板启动，独立 CLI 不能绕过面板许可。
-- 管理员 PowerShell 运行 `./install-schedule.ps1` 注册登录启动与每30分钟检查；计划任务只能打开工作模式面板，不能授予自动运行权限。`-Remove` 可卸载这两个任务。
-- 源规格：[spec.md](specs/daily-automation/spec.md)。执行及状态记录保存在本机 `logs/`，不随通用包分发。
+---
 
-以下为上游通用命令说明；新版每日制造出售以操作面板及上述规格为准。
+## 一键运行（两种方式）
 
-## 免责声明
+### 方式一：绿色免安装可执行文件（推荐）
 
-本项目及其自动化能力仅用于个人场景下减少重复性游戏负担：希望让使用者在游戏时间之外更专注生活、工作和学习，在游戏时间之内降低重复操作成本、提升正常游戏体验。
+无需安装 Python 或 `uv`，已内置全部依赖、RapidOCR PP-OCRv6 离线模型与界面模板：
 
-本项目不支持、不鼓励、也不应被用于影响游戏经济平衡、破坏公平性、批量牟利、规避游戏规则或对其他玩家体验产生负面影响的操作。使用者应自行遵守游戏服务条款、社区规则和所在地区的相关规定，并自行承担使用自动化工具带来的账号、数据和合规风险。
+1. 前往本仓库 [Releases](https://github.com/whosedream/delta-force-skill/releases) 下载 `DeltaForceHelper-v1.0.0-win64.zip`。
+2. 解压到本地普通目录（例如 `D:\DeltaForceHelper\`，不要放在只读目录如 `C:\Program Files`）。
+3. **双击 `DeltaForceHelper.exe`**（自动申请 UAC 管理员权限，默认启用 DirectML GPU 加速并在不支持时自动回退 CPU）。
+4. 首次打开自动生成 `config.json`：在面板选择启动器与游戏目录、填写四台等级后保存，点击 **开启自动模式** 即可。
 
-如果你发现本项目中的能力可能被误用，欢迎通过 issue 提出收敛建议、风险提示或安全边界优化。
+### 方式二：源码一键启动
 
-用于《三角洲行动》基地内特勤处、交易行、部门兑换和统计页面的本地自动化工具。
+适合开发者或需要自定义脚本的用户（需先安装 [uv](https://docs.astral.sh/uv/getting-started/installation/)）：
 
-当前设计原则：
-- 固定入口、固定按钮优先使用模板匹配。
-- 动态文本、倒计时、价格、物品名称优先使用 OCR。
-- 生产物品选择已经改为 OCR 路径，并支持在左侧物品列表中滚动查找。
-- 制造策略和游戏执行解耦：策略层决定“造什么”，游戏执行层决定“怎么造”。
+1. 克隆仓库并进入目录。
+2. **双击 `start-control.cmd`**：首次运行会自动调用 `setup.ps1` 创建 Python 3.12 虚拟环境 `.venv` 并安装锁定依赖，随后以管理员权限打开面板（默认启用 DirectML）。
 
-## 安装依赖
+---
 
-推荐使用仓库自带安装脚本：
+## 核心文档
 
-```powershell
-cd D:\delta-force-skill-minimal
-.\install_dependencies.ps1
-```
+- **[环境配置指南（docs/SETUP.md）](docs/SETUP.md)**：系统与游戏画面要求、绿色版/源码版部署、`config.json` 与 `.env` 字段说明、Windows 计划任务注册与本地 EXE 打包。
+- **[日常操作手册（docs/USER_MANUAL.md）](docs/USER_MANUAL.md)**：首次上手流程、面板各页功能、定价与 24 小时出售规则、安全红线、日志定位与常见故障排查。
+- **[需求规格（specs/daily-automation/spec.md）](specs/daily-automation/spec.md)** 与 **[实机验收记录（specs/daily-automation/verification.md）](specs/daily-automation/verification.md)**：S1–S5 规格及实机验收全量日志（含 6 轮 `<= 300s` 完整闭环与单轮四台全领全产上架 `172.44s` 记录）。
 
-这个脚本会：
-- 使用当前系统 Python 安装依赖。
-- 安装 `requirements.txt` 中的 GUI、OCR、图像识别、统计和 API 依赖。
-- 安装完成后验证关键模块能否导入。
+---
 
-如果希望隔离环境，可以创建 `.venv`：
+## 安全与交易边界（内置不可绕过）
 
-```powershell
-.\install_dependencies.ps1 -UseVenv
-.\.venv\Scripts\Activate.ps1
-```
+- **默认工作模式**：程序启动后默认禁止游戏操作，必须由用户在面板手动开启自动模式。
+- **人工接管即停**：检测到非助手键鼠输入、切换其他应用、锁屏或桌面不可用时，立即切回工作模式并停止后续操作，必须手动恢复。
+- **独立账号账本**：每轮基于游戏画面实时识别 `CNUID` 与四台等级，多账号数据严格隔离。
+- **严格核验与限额**：每轮补料默认上限 `1,000,000` 哈夫币；逐项核对完整品名、数量、总价、税后净收入与唯一按钮。
+- **结果不明绝不重试**：付款或上架结果无法确认时标记 `needs_review` 并停机等待人工核对；**确认上架（`listed`）不代表已成交**，当前不自动领取成交款。
+- **时限与正常退出**：启动前 30 秒托盘提示；游戏操作达 `240s` 停止发起新交易，单轮目标 `<= 300s`；仅在确认安全大厅/总览画面时发送 `WM_CLOSE` 正常退出，绝不强杀游戏进程。
 
-只检查依赖是否可用，不执行安装：
+---
 
-```powershell
-.\install_dependencies.ps1 -VerifyOnly
-```
+## 开发者回归与本地打包
 
-依赖来源：
-
-```text
-requirements.txt
-```
-
-主要依赖包括：
-- `pywin32`：Windows 窗口、截图、鼠标键盘操作。
-- `Pillow`、`opencv-python`、`numpy`：截图处理和模板匹配。
-- `rapidocr`、`onnxruntime-directml`：本地 OCR。
-- `openai`、`python-dotenv`：可选的外部模型/API 配置。
-- `psutil`：进程检测。
-
-`cc-connect.cmd` 属于外部通信环境，不由本仓库安装脚本安装。
-
-## 脚本清单
-
-当前仓库根目录下的脚本：
-
-```text
-install_dependencies.ps1
-watch_collect_produce_dynamic.ps1
-main.py
-```
-
-用途说明：
-- `install_dependencies.ps1`：安装并验证 Python 依赖。
-- `watch_collect_produce_dynamic.ps1`：动态循环执行特勤处收取和制造，根据下一次预计完成时间安排下轮执行。
-- `main.py`：所有自动化能力的 CLI 入口，包含截图、识别、收取、制造、购买、兑换、统计页面等命令。
-
-## 常用命令
-
-登录、启动和进入大厅：
+在 Windows PowerShell 仓库根目录执行：
 
 ```powershell
-# 一键流程：未登录时发送二维码，扫码后启动游戏，并在识别到 Tab 开始游戏时进入大厅
-python main.py login_launch_and_enter_game --login-channel qq
-python main.py login_launch_and_enter_game --login-channel wechat
+# 初始化 Python 3.12 环境
+./setup.ps1
 
-# 分段流程：只发送/刷新登录二维码
-python main.py refresh_qr_send --login-channel qq --message "WeGame QQ扫码登录二维码"
-python main.py refresh_qr_send --login-channel wechat --message "WeGame 微信二维码"
+# 完整离线开发门禁（静态卫生 + 单元测试 + 虚拟游戏 E2E + 真实原图回放 + 实时文件 SHA256 保护）
+uv run python -X utf8 scripts/dev_gate.py
 
-# 分段流程：已登录 WeGame 后启动三角洲并进入大厅
-python main.py launch_and_enter_game
+# 标准 unittest 回归
+uv run python -X utf8 -m unittest discover -s tests
 
-# 仅处理游戏内 Tab 开始游戏提示
-python main.py enter_game_by_tab_prompt
+# 本地构建独立绿色 EXE 压缩包（输出至 dist/DeltaForceHelper-v1.0.0-win64.zip）
+./build-release.ps1 -Version v1.0.0
 ```
 
-说明：
-- QQ/微信登录页切换使用 WeGame 登录窗口的归一化坐标。
-- 二维码失效时优先匹配二维码中心旋转箭头模板；二维码有效时只截图发送。
-- 进入游戏时会先 OCR 识别 `Tab` 和 `开始游戏`，再激活游戏窗口、点击中心拿焦点、发送 `Tab`。
-
-基础状态：
-
-```powershell
-python main.py windows
-python main.py screenshot
-python main.py buttons
-python main.py status
-python main.py next_action
-python main.py collect_completed
-```
-
-特勤处固定物品制造：
-
-```powershell
-python main.py produce_station_item workbench "4.6x30mm" --dry-run
-python main.py produce_station_items "tech_center=svd" "workbench=4.6x30mm" "pharmacy_station=精密护甲维修包" "armor_bench=精英防弹背心"
-```
-
-利润最优制造：
-
-> 暂时不要使用以下利润最优命令：该模式依赖远程利润接口，目前该接口不可用。请改用固定物品制造模式。
-
-```powershell
-python main.py plan_swat_products --metric hourlyProfit
-python main.py produce_swat_products --metric hourlyProfit
-python main.py produce_swat_products --metric profit
-```
-
-交易行购买：
-
-```powershell
-python main.py buy_market_item "7.62x51 M80" 400
-```
-
-部门兑换：
-
-```powershell
-python main.py redeem_department_item "医疗部门" "户外医疗箱" 3
-```
-
-统计页面：
-
-```powershell
-python main.py analytics_server --host 127.0.0.1 --port 8765
-python main.py analytics_summary --limit 20
-```
-
-统计页面地址：
-
-```text
-http://127.0.0.1:8765/
-```
-
-## 数据看板
-
-项目内置一个本地数据看板，用于查看自动化运行过程中的制造、兑换、购买和收取记录。看板只读取本机数据，不会上传到远端。
-
-界面示意：
-
-![三角洲行动数据台](image.png)
-
-启动方式：
-
-```powershell
-python main.py analytics_server --host 127.0.0.1 --port 8765
-```
-
-浏览器访问：
-
-```text
-http://127.0.0.1:8765/
-```
-
-数据来源：
-
-```text
-logs/analytics.sqlite3
-```
-
-当前看板主要展示：
-- 总事件数、总数量、购买成本、兑换成本、预期利润等核心指标。
-- 按事件类型聚合的统计，例如制造、购买、兑换、收取。
-- 按物品或部门聚合的成本、预期收益、预期利润。
-- 最近事件明细，便于回看每次自动化执行读到的成本、税后价、产量和收益。
-
-
-说明：
-- `analytics_summary` 适合在命令行快速查看统计摘要。
-- `analytics_server` 适合用浏览器长期观察数据。
-- `logs/analytics.sqlite3` 属于本地运行数据，默认不会提交到 Git。
-
-## 动态循环脚本
-
-固定物品模式：
-
-```powershell
-.\watch_collect_produce_dynamic.ps1 -ProductionMode fixed
-```
-
-利润最优模式：
-
-> 暂时不要使用以下利润最优循环模式：该模式依赖远程利润接口，目前该接口不可用。请改用 `-ProductionMode fixed`。
-
-```powershell
-.\watch_collect_produce_dynamic.ps1 -ProductionMode profit
-.\watch_collect_produce_dynamic.ps1 -ProductionMode profit -SwatMetric hourlyProfit
-.\watch_collect_produce_dynamic.ps1 -ProductionMode profit -SwatMetric profit
-```
-
-固定模式自定义物品：
-
-```powershell
-.\watch_collect_produce_dynamic.ps1 -ProductionMode fixed -FixedSpecs "tech_center=svd","workbench=4.6x30mm","pharmacy_station=精密护甲维修包","armor_bench=精英防弹背心"
-```
-
-## 生产物品选择
-
-当前生产物品选择链路：
-
-```text
-produce_station_item
-  -> 点击空闲槽位
-  -> click_item_by_ocr_text(item_name)
-     -> OCR 当前列表
-     -> 找不到则在物品列表区域内滚动
-     -> 重新 OCR
-     -> 到底或超过最大滚动次数才失败
-```
-
-说明：
-- 生产物品名称不再先走模板匹配。
-- 固定按钮、入口、确认按钮仍保留模板匹配。
-- 生产物品列表滚动区域使用相对坐标，会按当前游戏窗口尺寸缩放。
-
-当前确认可用的 4K 基准区域：
-
-```text
-区域：(270,815) 到 (770,1405)
-滚动点：(520,1140)
-```
-
-## 分辨率适配
-
-目标支持 16:9 游戏窗口：
-
-```text
-1920x1080
-2560x1440
-3840x2160
-```
-
-实现方式：
-- 模板以 4K 截图为基准，识别时按窗口宽度自动缩放。
-- 模板匹配会尝试临近尺度，降低 DPI 或截图缩放误差带来的影响。
-- ROI、交易行滑条、购买按钮、生产物品列表滚动区域使用相对坐标。
-- 黄色完成态、空闲态、倒计时 OCR 的局部检测阈值按窗口面积或高度缩放。
-
-## 利润数据
-
-远端利润接口配置：
-
-> 当前远端利润接口不可用，利润最优模式暂时不要使用。本节仅保留历史配置说明。
-
-```powershell
-python main.py config --swat-cookie "..." --swat-version "..." --swat-swimlane "..."
-```
-
-`4.6x30mm` 当前本地配置已对齐远端利润接口：
-
-```text
-unitExpectedRevenue = 3997
-outputQuantity = 150
-expectedRevenue = 599550
-```
-
-运行时如果 OCR 读出的单价明显低于本地可信值，会忽略该异常读数，避免把收益写成错误的小值。
-
-## 模板与 OCR 边界
-
-仍然建议使用模板匹配的场景：
-- 特勤处入口。
-- 空闲槽位。
-- 固定按钮。
-- 退出、确认类按钮。
-
-优先使用 OCR 的场景：
-- 生产物品名称。
-- 动态数字。
-- 会滚动的列表。
-- 价格、倒计时、库存等动态文本。
+> 本地运行产生的 `config.json`、`.env`、`logs/`、`screenshots/`、`build/`、`dist/` 均在 `.gitignore` 中排除，绝不随源码或绿色包分发。
