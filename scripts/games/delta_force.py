@@ -1139,7 +1139,7 @@ def classify_navigation_screen(image, items):
     if (back and any(t in text for text in texts for t in ('请放入生产图纸', '已解锁'))) or (
             back and len(recipe_filters & {'价格', '品质', '全部类型'}) >= 2
             and any(t in text for text in texts for t in ('参考价格', '剩余时间', '键补齐', '中止', '领取'))) or (
-            modal_back and any('一键补齐清单' in text for text in texts)):
+            modal_back and any('键补齐清单' in text for text in texts)):
         return 'recipe'
     if back and '升级制造' in texts and sum(label in texts for label in STATION_LABELS.values()) >= 2:
         return 'base_map'
@@ -2914,7 +2914,7 @@ def prepare_materials_if_needed(
     pilot=None,
 ) -> Dict:
     from scripts import round_runtime
-    from scripts.daily_strategy import full_cost, parse_fill_rows
+    from scripts.daily_strategy import full_cost, parse_fill_pages, parse_fill_rows
     round_runtime.require_transaction()
     if conservative_revenue is not None:
         conservative_revenue = min(conservative_revenue, expected_revenue)
@@ -3007,8 +3007,52 @@ def prepare_materials_if_needed(
                 int(material_image.height * 0.64) - int(material_image.height * 0.22),
             )
             check_fill(material_ocr['items'], pilot, estimated_cost, crop_size=crop_size)
-        shortages = parse_fill_rows(material_ocr['items'], recipe_materials, estimated_cost,
-                                    int(material_image.width * .80) - int(material_image.width * .30))
+        crop_width = int(material_image.width * 0.80) - int(material_image.width * 0.30)
+        try:
+            shortages = parse_fill_rows(material_ocr['items'], recipe_materials, estimated_cost, crop_width)
+        except ValueError as exc:
+            if pilot or len(recipe_materials) <= 3 or '补料明细合计与付款总价不一致' not in str(exc):
+                press_key('esc')
+                time.sleep(0.4)
+                raise
+            # The fill-confirm dialog displays at most 3 rows per viewport; scroll
+            # inside the modal list to read remaining materials for 4+ item recipes.
+            pages = [material_ocr['items']]
+            shortages = None
+            scroll_x = int(material_image.width * 0.50)
+            scroll_y = int(material_image.height * 0.45)
+            for _ in range(max(1, len(recipe_materials) - 3)):
+                if not scroll(scroll_x, scroll_y, WINDOW_TITLE, wheel_delta=-720):
+                    break
+                time.sleep(0.5)
+                next_path = take_screenshot(WINDOW_TITLE)
+                next_image = _load_screenshot(next_path)
+                next_ocr = read_rapidocr_items(next_image.crop((
+                    int(next_image.width * 0.30), int(next_image.height * 0.22),
+                    int(next_image.width * 0.80), int(next_image.height * 0.64),
+                )))
+                next_unavail = [item["text"] for item in next_ocr["items"]
+                                if "暂无售卖" in item["text"] or "前去兑换" in item["text"] or "对局内拾取" in item["text"]]
+                if next_unavail:
+                    press_key("esc")
+                    return _result(
+                        "prepare_materials_if_needed", needed=True, success=False, skipped=True,
+                        reason="materials_not_purchasable", unavailableTexts=next_unavail,
+                        steps=steps, screenshotPath=next_path,
+                    )
+                pages.append(next_ocr['items'])
+                try:
+                    shortages = parse_fill_pages(pages, recipe_materials, estimated_cost, crop_width)
+                    break
+                except ValueError as page_exc:
+                    if '补料明细合计与付款总价不一致' not in str(page_exc):
+                        press_key('esc')
+                        time.sleep(0.4)
+                        raise
+            if shortages is None:
+                press_key('esc')
+                time.sleep(0.4)
+                raise
         complete_cost = full_cost(recipe_materials, shortages, estimated_cost)
         if complete_cost >= conservative_revenue:
             press_key('esc')

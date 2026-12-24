@@ -38,7 +38,7 @@ def full_cost(materials, shortages, purchase_spend):
     return math.ceil(owned_value + purchase_spend)
 
 
-def parse_fill_rows(items, materials, total, width):
+def _extract_fill_page(items, materials, width):
     names = {re.sub(r'\s+', '', m['itemName']): m['itemName'] for m in materials}
     rows = []
     for item in items:
@@ -47,7 +47,7 @@ def parse_fill_rows(items, materials, total, width):
         if match and match[1] in names:
             rows.append((item['box']['y'], names[match[1]], int(match[2] or 1)))
     rows.sort()
-    shortages, amounts = {}, []
+    shortages, amounts = {}, {}
     for index, (y, name, quantity) in enumerate(rows):
         if name in shortages:
             raise ValueError('补料材料名称重复，无法确认完整清单')
@@ -57,12 +57,31 @@ def parse_fill_rows(items, materials, total, width):
         if not money:
             raise ValueError(f'{name} 补料行金额无法读取')
         last = max(money, key=lambda i: i['box']['y'])
-        amounts.append(int(re.sub(r'\D', '', last['text'])))
+        amounts[name] = int(re.sub(r'\D', '', last['text']))
         shortages[name] = quantity
-    if not shortages or sum(amounts) != total:
+    return shortages, amounts
+
+
+def parse_fill_pages(pages, materials, total, width):
+    shortages, amounts = {}, {}
+    for items in pages:
+        page_shortages, page_amounts = _extract_fill_page(items, materials, width)
+        for name, quantity in page_shortages.items():
+            amount = page_amounts[name]
+            if name in shortages:
+                if shortages[name] != quantity or amounts[name] != amount:
+                    raise ValueError('补料材料名称重复，无法确认完整清单')
+                continue
+            shortages[name] = quantity
+            amounts[name] = amount
+    if not shortages or sum(amounts.values()) != total:
         raise ValueError('补料明细合计与付款总价不一致，禁止付款')
     full_cost(materials, shortages, total)
     return shortages
+
+
+def parse_fill_rows(items, materials, total, width):
+    return parse_fill_pages([items], materials, total, width)
 
 
 def rank_plan(plan, curves):

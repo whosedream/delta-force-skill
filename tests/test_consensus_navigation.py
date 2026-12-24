@@ -251,6 +251,14 @@ class StationRecipeNavigationTests(unittest.TestCase):
                 self.assertEqual(game.classify_navigation_screen(
                     Image.new('RGB', (1920, 1080)), frame + ACTIVE_RECIPE), expected)
 
+    def test_fill_modal_with_dropped_leading_char_still_classifies_as_recipe(self):
+        dropped_fill = [item('键补齐清单', 252, 518), item('Esc', 943, 936), item('返回', 942, 971)]
+        self.assertEqual(game.classify_navigation_screen(Image.new('RGB', (1920, 1080)), dropped_fill), 'recipe')
+        result, keys, clicks, safe = self.replay([dropped_fill, ACTIVE_RECIPE, LOBBY])
+        self.assertTrue(result['safe'])
+        self.assertEqual(keys.call_count, 2)
+        clicks.assert_called_once()
+
 
 class PreLobbyRecognitionTests(unittest.TestCase):
     replay = VerifiedRecoveryTests.replay

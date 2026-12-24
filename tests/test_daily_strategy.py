@@ -85,6 +85,38 @@ class DailyStrategyTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             strategy.parse_fill_rows(words, materials, 300, 1000)
 
+    def test_fill_pages_merge_four_material_scroll_and_reject_inconsistent_overlap(self):
+        def word(text, x, y):
+            return {'text': text, 'box': {'x': x, 'y': y, 'height': 20}}
+        materials = [
+            {'itemName': '调料套组', 'count': 1, 'perPrice': 6779},
+            {'itemName': '防弹陶瓷', 'count': 1, 'perPrice': 36603},
+            {'itemName': '角磨机', 'count': 1, 'perPrice': 3901},
+            {'itemName': '原木木板', 'count': 1, 'perPrice': 4025},
+        ]
+        page1 = [
+            word('调料套组', 180, 158), word('6,779', 800, 171),
+            word('防弹陶瓷', 180, 286), word('36,603', 800, 298),
+            word('角磨机', 180, 414), word('3,901', 800, 427),
+        ]
+        page2 = [
+            word('防弹陶瓷', 180, 158), word('36,603', 800, 171),
+            word('角磨机', 180, 286), word('3,901', 800, 298),
+            word('原木木板', 180, 414), word('4,025', 800, 427),
+        ]
+        self.assertEqual(
+            strategy.parse_fill_pages([page1, page2], materials, 51308, 960),
+            {'调料套组': 1, '防弹陶瓷': 1, '角磨机': 1, '原木木板': 1},
+        )
+        # Overlap with changed price must still fail closed.
+        bad_page2 = list(page2)
+        bad_page2[1] = word('36,604', 800, 171)
+        with self.assertRaises(ValueError):
+            strategy.parse_fill_pages([page1, bad_page2], materials, 51309, 960)
+        # Incomplete sum still fails closed.
+        with self.assertRaises(ValueError):
+            strategy.parse_fill_pages([page1], materials, 51308, 960)
+
 
 if __name__ == '__main__':
     unittest.main()
