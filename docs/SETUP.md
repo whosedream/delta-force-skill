@@ -1,6 +1,6 @@
 # 环境配置指南（SETUP）
 
-本文介绍如何在 Windows 10/11 上完成 **Delta Force Helper v1.0** 的部署、游戏画面配置、配置文件填写、可选定时任务注册以及本地 EXE 打包。
+本文介绍如何在 Windows 10/11 上完成 **Delta Force Helper v1.1** 的部署、游戏画面配置、配置文件填写、可选定时任务注册以及本地 EXE 打包。
 
 ---
 
@@ -23,10 +23,10 @@
 
 ### 方式 A：绿色免安装可执行文件（推荐普通用户）
 
-1. 从 GitHub [Releases](https://github.com/whosedream/delta-force-skill/releases) 下载 `DeltaForceHelper-v1.0.0-win64.zip`（以及可选的 `.sha256` 校验文件）。
+1. 从 GitHub [Releases](https://github.com/whosedream/delta-force-skill/releases) 下载 `DeltaForceHelper-v1.1.0-win64.zip`（以及可选的 `.sha256` 校验文件）。
 2. （可选）在 PowerShell 中核对压缩包完整性：
    ```powershell
-   Get-FileHash .\DeltaForceHelper-v1.0.0-win64.zip -Algorithm SHA256
+   Get-FileHash .\DeltaForceHelper-v1.1.0-win64.zip -Algorithm SHA256
    ```
 3. 将压缩包完整解压到**可写目录**（例如 `D:\DeltaForceHelper\`），不要放进 `C:\Program Files` 等系统只读目录，也不要只把 `.exe` 单独拖出来（需与同级 `_internal\` 目录保持在一起）。
 4. 目录结构如下：
@@ -98,17 +98,17 @@
   "market_production": {
     "source": "kkrb",
     "station_levels": {
-      "tech_center": 1,
-      "workbench": 1,
-      "pharmacy_station": 1,
-      "armor_bench": 1
+      "tech_center": 3,
+      "workbench": 3,
+      "pharmacy_station": 3,
+      "armor_bench": 3
     },
     "metric": "hour",
     "max_price_age_minutes": 120
   },
   "desktop": {
-    "launcher_path": "D:\\DeltaForce\\delta_force_launcher.exe",
-    "game_root": "D:\\DeltaForce",
+    "launcher_path": "D:\\Delta Force\\launcher\\delta_force_launcher.exe",
+    "game_root": "D:\\Delta Force\\Delta Force",
     "auto_start": true,
     "wait_seconds": 240,
     "width": 1920,
@@ -117,7 +117,7 @@
   "automation": {
     "interval_minutes": 30,
     "start_delay_minutes": 0,
-    "idle_minutes": 2,
+    "idle_minutes": 1,
     "defer_when_active": true,
     "close_game_after_round": true,
     "round_purchase_limit": 1000000
@@ -145,7 +145,7 @@
 - **`desktop.auto_start`**：勾选后，游戏未运行时由助手自动拉起启动器进入大厅；关闭则要求游戏已手动打开。
 - **`desktop.width` / `height`**：期望游戏客户区宽高（强烈推荐 `1920` × `1080`）。
 - **`automation.interval_minutes`**：常规行情检查间隔（默认 `30` 分钟；当有工位到期时会在到期后 `+2` 分钟自动触发检查）。
-- **`automation.idle_minutes`**：启动前等待键鼠空闲的分钟数（`0` 表示开启自动模式后立即检查行情，仍保留启动前 30 秒倒计时与接管保护）。
+- **`automation.idle_minutes`**：到点准备启动游戏前等待键鼠连续空闲的分钟数（默认 `1`；设为 `0` 表示不额外等待空闲，仍保留启动前 30 秒倒计时与接管保护）。后台守候等待期间正常使用电脑不会取消自动收菜。
 - **`automation.round_purchase_limit`**：单轮补料总支出上限（哈夫币，默认 `1000000`）。
 - **`automation.close_game_after_round`**：本轮结束后在安全大厅画面发送 `WM_CLOSE` 正常退出游戏（默认 `true`）。
 

@@ -1,4 +1,4 @@
-# Delta Force Helper（三角洲行动特勤处每日自动化助手 v1.0）
+# Delta Force Helper（三角洲行动特勤处一键收菜助手 v1.1）
 
 面向《三角洲行动》国服 Windows 客户端的本地桌面自动化工具：自动完成特勤处四台（技术中心、工作台、制药台、防具台）的**行情选品、到期领取、缺料补齐、续产开工、交易行条件上架**与**正常退出**。
 
@@ -16,10 +16,10 @@
 
 无需安装 Python 或 `uv`，已内置全部依赖、RapidOCR PP-OCRv6 离线模型与界面模板：
 
-1. 前往本仓库 [Releases](https://github.com/whosedream/delta-force-skill/releases) 下载 `DeltaForceHelper-v1.0.0-win64.zip`。
+1. 前往本仓库 [Releases](https://github.com/whosedream/delta-force-skill/releases) 下载最新版 `DeltaForceHelper-v1.1.0-win64.zip`。
 2. 解压到本地普通目录（例如 `D:\DeltaForceHelper\`，不要放在只读目录如 `C:\Program Files`）。
 3. **双击 `DeltaForceHelper.exe`**（自动申请 UAC 管理员权限，默认启用 DirectML GPU 加速并在不支持时自动回退 CPU）。
-4. 首次打开自动生成 `config.json`：在面板选择启动器与游戏目录、填写四台等级后保存，点击 **开启自动模式** 即可。
+4. **开箱即用**：首次打开自动扫描启动器与游戏目录，默认已配好 `1920×1080`、自动启动、四台等级上限 `3`（自动按游戏内 `Lv.1–3` 适配）及空闲避让 `1` 分钟；确认路径无误后直接点 **「开启自动收菜」** 即可。
 
 ### 方式二：源码一键启动
 
@@ -41,7 +41,7 @@
 ## 安全与交易边界（内置不可绕过）
 
 - **默认工作模式**：程序启动后默认禁止游戏操作，必须由用户在面板手动开启自动模式。
-- **人工接管即停**：检测到非助手键鼠输入、切换其他应用、锁屏或桌面不可用时，立即切回工作模式并停止后续操作，必须手动恢复。
+- **后台不打扰、操作即让权**：后台守候等待下一轮期间可正常使用电脑，不会误杀挂机；到点需要启动游戏前先检查空闲并提前 30 秒提示，**倒计时或操作游戏期间**动键鼠、锁屏或桌面不可用时立即切回工作模式并停止后续操作，必须手动恢复。
 - **独立账号账本**：每轮基于游戏画面实时识别 `CNUID` 与四台等级，多账号数据严格隔离。
 - **严格核验与限额**：每轮补料默认上限 `1,000,000` 哈夫币；逐项核对完整品名、数量、总价、税后净收入与唯一按钮。
 - **结果不明绝不重试**：付款或上架结果无法确认时标记 `needs_review` 并停机等待人工核对；**确认上架（`listed`）不代表已成交**，当前不自动领取成交款。
@@ -63,8 +63,8 @@ uv run python -X utf8 scripts/dev_gate.py
 # 标准 unittest 回归
 uv run python -X utf8 -m unittest discover -s tests
 
-# 本地构建独立绿色 EXE 压缩包（输出至 dist/DeltaForceHelper-v1.0.0-win64.zip）
-./build-release.ps1 -Version v1.0.0
+# 本地构建独立绿色 EXE 压缩包（输出至 dist/DeltaForceHelper-v1.1.0-win64.zip）
+./build-release.ps1 -Version v1.1.0
 ```
 
 > 本地运行产生的 `config.json`、`.env`、`logs/`、`screenshots/`、`build/`、`dist/` 均在 `.gitignore` 中排除，绝不随源码或绿色包分发。
