@@ -104,13 +104,42 @@ class DesktopRuntimeTests(unittest.TestCase):
         permit = patch('scripts.device_activity.require_permission')
         permit.start()
         self.addCleanup(permit.stop)
-        self.options = {**desktop.DEFAULTS, "launcher_path": "launcher.exe", "game_root": "game"}
+        self.options = {
+            **desktop.DEFAULTS,
+            "launcher_path": "launcher.exe",
+            "game_root": "game",
+            "width": 2560,
+            "height": 1600,
+        }
         windows = patch.object(launcher, "_visible_windows", return_value=[])
         windows.start()
         self.addCleanup(windows.stop)
         activation = patch("scripts.window.activate_window", return_value=True)
         activation.start()
         self.addCleanup(activation.stop)
+
+    def test_defaults_and_detect_game_paths(self):
+        import json
+        self.assertEqual((desktop.DEFAULTS["width"], desktop.DEFAULTS["height"]), (1920, 1080))
+        example = json.loads((Path(__file__).resolve().parent.parent / "config.production.example.json").read_text(encoding="utf-8"))
+        self.assertTrue(example["desktop"]["auto_start"])
+        self.assertEqual((example["desktop"]["width"], example["desktop"]["height"]), (1920, 1080))
+        self.assertEqual(example["automation"]["idle_minutes"], 1)
+        self.assertEqual(example["market_production"]["station_levels"],
+                         {"tech_center": 3, "workbench": 3, "pharmacy_station": 3, "armor_bench": 3})
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            launcher_exe = root / "Delta Force" / "launcher" / "delta_force_launcher.exe"
+            launcher_exe.parent.mkdir(parents=True)
+            launcher_exe.touch()
+            client_exe = root / "Delta Force" / "Delta Force" / "DeltaForce" / "Binaries" / "Win64" / "DeltaForceClient-Win64-Shipping.exe"
+            client_exe.parent.mkdir(parents=True)
+            client_exe.touch()
+            fake_proc = Mock(info={"name": "delta_force_launcher.exe", "exe": str(launcher_exe)})
+            with patch("psutil.process_iter", return_value=[fake_proc]):
+                detected = desktop.detect_game_paths()
+            self.assertEqual(detected["launcher_path"], str(launcher_exe))
+            self.assertEqual(detected["game_root"], str(root / "Delta Force" / "Delta Force"))
 
     def test_install_can_live_in_directory_with_spaces(self):
         with tempfile.TemporaryDirectory(prefix="delta portable ") as folder:

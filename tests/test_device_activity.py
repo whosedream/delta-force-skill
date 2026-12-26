@@ -186,6 +186,31 @@ class TakeoverDiagnosticTests(unittest.TestCase):
         self.assertEqual(event['extraHex'], '0x0')
         self.assertEqual(event['point'], [101, 200])
 
+    def test_zero_delta_injected_mouse_move_is_ignored_while_real_and_nonzero_still_takeover(self):
+        triggered = []
+        ignored = []
+        monitor = activity.ActivityMonitor(
+            5,
+            on_external_input=lambda: triggered.append(True),
+            on_ignored_event=lambda detail: ignored.append(detail),
+        )
+        monitor.last_activity = 50.0
+        monitor.observe_event(activity.INPUT_TAG, (1802, 10), kind='mouse', message=0x0200, flags=activity.LLMHF_INJECTED)
+
+        # Synthetic 0-pixel injected WM_MOUSEMOVE heartbeat is ignored and audited.
+        monitor.observe_event(0, (1802, 10), kind='mouse', message=0x0200, flags=activity.LLMHF_INJECTED)
+        self.assertEqual(triggered, [])
+        self.assertEqual(monitor.last_activity, 50.0)
+        self.assertEqual(len(ignored), 1)
+        self.assertEqual(ignored[0]['ignoredReason'], 'zero_delta_injected_move')
+
+        # Hardware (non-injected) 0px move, non-zero injected move, injected click, and injected key all still trigger.
+        monitor.observe_event(0, (1802, 10), kind='mouse', message=0x0200, flags=0)
+        monitor.observe_event(0, (1803, 10), kind='mouse', message=0x0200, flags=activity.LLMHF_INJECTED)
+        monitor.observe_event(0, (1803, 10), kind='mouse', message=0x0201, flags=activity.LLMHF_INJECTED)
+        monitor.observe_event(0, None, kind='keyboard', message=0x0100, flags=activity.LLKHF_INJECTED)
+        self.assertEqual(len(triggered), 4)
+
     def test_keyboard_diagnostics_never_retain_vk_or_scan_codes(self):
         monitor = activity.ActivityMonitor(5)
         monitor.observe_event(0, None, kind='keyboard', message=0x0100, flags=0)

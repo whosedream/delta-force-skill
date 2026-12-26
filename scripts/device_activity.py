@@ -154,6 +154,19 @@ class ActivityMonitor:
         self.last_ignored_event = None
         self.thread = threading.Thread(target=self._listen, daemon=True)
 
+    def _is_zero_delta_injected_mouse_move(self, extra, kind, message, flags, delta_px):
+        """Ignore synthetic 0-pixel WM_MOUSEMOVE heartbeats from OS/background apps."""
+        return (
+            extra == 0
+            and kind == 'mouse'
+            and message == 0x0200
+            and flags is not None
+            and bool(int(flags) & LLMHF_INJECTED)
+            and isinstance(delta_px, dict)
+            and delta_px.get('dx') == 0
+            and delta_px.get('dy') == 0
+        )
+
     def _match_game_center_warp(self, extra, kind, message, point, delta_px):
         """Return game process name only for single-step WM_MOUSEMOVE jumps onto the
         active game window's exact client center (e.g. Unreal SetCursorPos recenter).
@@ -240,6 +253,12 @@ class ActivityMonitor:
                 'point': [int(point[0]), int(point[1])] if point is not None else None,
                 'deltaPx': delta_px,
             }
+            if self._is_zero_delta_injected_mouse_move(extra, kind, message, flags, delta_px):
+                ignored = {**event_meta, 'ignoredReason': 'zero_delta_injected_move'}
+                self.last_ignored_event = ignored
+                if self.on_ignored_event is not None:
+                    self.on_ignored_event(ignored)
+                return
             warp_proc = self._match_game_center_warp(extra, kind, message, point, delta_px)
             if warp_proc is not None:
                 ignored = {
@@ -284,7 +303,8 @@ class ActivityMonitor:
             self.last_activity = time.monotonic()
             self.was_unavailable = False
         if time.monotonic() - self.last_activity < self.idle_seconds:
-            raise UserActive(f'检测到设备使用，等待连续空闲 {self.idle_seconds // 60} 分钟。')
+            wait_min = max(1, int(math.ceil(self.idle_seconds / 60)))
+            raise UserActive(f'检测到你正在使用电脑，将在连续空闲 {wait_min} 分钟后自动开始。')
 
     def _listen(self):
         hooks = []

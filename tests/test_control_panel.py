@@ -145,6 +145,78 @@ class PanelTests(unittest.TestCase):
             ControlPanel.on_external_input(panel)
             self.assertEqual(panel.permission.pause.called, not test_mode)
 
+    def test_background_sleep_allows_desktop_use_while_active_game_takeover_still_pauses(self):
+        with tempfile.TemporaryDirectory() as folder:
+            panel = SimpleNamespace(
+                e2e_test=False,
+                verify_at=None,
+                game_active=False,
+                permission=Mock(automatic=True),
+                events=queue.Queue(),
+                monitor=Mock(describe_last_external_event=Mock(return_value=None)),
+            )
+            # While sleeping between rounds, normal PC mouse/keyboard use must not kill auto mode.
+            ControlPanel.on_external_input(panel)
+            panel.permission.pause.assert_not_called()
+
+            # As soon as worker enters 30s pre-launch countdown or game operation, takeover pauses immediately.
+            proc = SimpleNamespace(
+                stdout=[
+                    '@STATUS {"phase": "30秒后启动游戏；可随时进入工作模式", "countdown": 30, "gameActive": true}\n',
+                ],
+                wait=Mock(return_value=0),
+            )
+            # Simulate live read before process exits by inspecting mid-stream state.
+            log_path = Path(folder) / 'test.log'
+            seen_active = []
+
+            class LiveStdout:
+                def __iter__(self):
+                    yield '@STATUS {"phase": "30秒后启动游戏；可随时进入工作模式", "countdown": 30, "gameActive": true}\n'
+                    seen_active.append(panel.game_active)
+                    ControlPanel.on_external_input(panel)
+                    yield '@STATUS {"phase": "待机守候", "gameActive": false}\n'
+                    seen_active.append(panel.game_active)
+
+            proc.stdout = LiveStdout()
+            ControlPanel.read_output(panel, proc, log_path, 'exit')
+            self.assertEqual(seen_active, [True, False])
+            panel.permission.pause.assert_called_once()
+            self.assertFalse(panel.game_active)
+
+    def test_read_dashboard_snapshot_formats_stations_and_pending_sales(self):
+        import json
+        from control_panel import read_dashboard_snapshot
+
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            logs = root / 'logs'
+            logs.mkdir()
+            (logs / 'production_state.json').write_text(json.dumps({
+                'lastCnuid': '63458337429853468975',
+                'accounts': {
+                    '63458337429853468975': {
+                        'stations': {
+                            'workbench': {'itemName': '7.62x39mm PS', 'nextCollectAt': '2026-12-27T07:30:50'},
+                            'tech_center': {'itemName': '多用途战术增高架', 'nextCollectAt': '2026-12-27T02:00:00'},
+                        },
+                        'saleBatches': {
+                            'b1': {'status': 'pending'},
+                            'b2': {'status': 'listed'},
+                            'b3': {'status': 'needs_review'},
+                        },
+                    }
+                },
+            }, ensure_ascii=False), encoding='utf-8')
+            snap = read_dashboard_snapshot(root, now=datetime(2026, 12, 27, 3, 30))
+            self.assertIn('7.62x39mm PS', snap['stations']['workbench'])
+            self.assertIn('07:30', snap['stations']['workbench'])
+            self.assertIn('已到期', snap['stations']['tech_center'])
+            self.assertIn('空闲', snap['stations']['pharmacy_station'])
+            self.assertIn('1 批待售', snap['sales'])
+            self.assertIn('1 批结果待核对', snap['sales'])
+            self.assertIn('8975', snap['sales'])
+
     def test_e2e_enable_starts_only_one_round(self):
         panel = SimpleNamespace(e2e_test=True, verify_at=None, save=Mock(return_value=True),
                                 permission=Mock(), process=None, monitor=Mock(), run=Mock())

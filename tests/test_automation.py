@@ -174,6 +174,52 @@ class ScheduleTests(unittest.TestCase):
                 automation.run_schedule(args, options)
             cycle.assert_called_once()
 
+    def test_no_action_daily_cycle_prints_human_summary_without_idle_wait(self):
+        import io
+        from contextlib import redirect_stdout
+        from scripts.device_activity import UserActive
+
+        stream = io.StringIO()
+        state = {
+            'producing': [
+                {'station': 'workbench', 'nextCollectAt': '2026-12-27T07:30:50'},
+                {'station': 'tech_center', 'nextCollectAt': '2026-12-27T09:00:28'},
+            ]
+        }
+        with tempfile.TemporaryDirectory() as folder, redirect_stdout(stream), \
+             patch.object(automation, 'ROOT', Path(folder)), \
+             patch.object(automation, 'load_config', return_value={'price_strategy': {'enabled': True}}), \
+             patch.object(automation, 'assert_input_allowed', side_effect=UserActive('busy')), \
+             patch.object(automation, 'prepare_recent_market', return_value={'gameRequired': False, 'plan': {'selected': []}}), \
+             patch.object(game, 'compute_next_action', return_value=state), \
+             patch.object(game, '_load_production_state', return_value={'saleBatches': {}}):
+            args = type('Args', (), {'stop_file': None, 'once': True})()
+            automation.run_schedule(args, automation.DEFAULTS)
+        output = stream.getvalue()
+        self.assertIn('巡检完成：2 台生产中（最早 07:30 工作台到期），待售 0 批，本轮无需启动游戏。', output)
+        self.assertIn('"gameActive": false', output)
+
+    def test_round_timeout_in_recurring_schedule_logs_calm_summary_without_traceback(self):
+        import io
+        from contextlib import redirect_stdout
+        from scripts.round_runtime import RoundTimeout
+
+        stream = io.StringIO()
+        with tempfile.TemporaryDirectory() as folder, redirect_stdout(stream):
+            stop = Path(folder) / 'stop'
+
+            def stop_after_sleep(_seconds):
+                stop.touch()
+
+            args = type('Args', (), {'stop_file': stop, 'once': False})()
+            with patch.object(automation, 'load_config', return_value={'price_strategy': {'enabled': True}}), \
+                 patch.object(automation, 'run_daily_cycle', side_effect=RoundTimeout('本轮已到240秒，不再发起新交易，准备退出')), \
+                 patch.object(automation.time, 'sleep', side_effect=stop_after_sleep), \
+                 patch.object(automation.traceback, 'print_exc') as tb:
+                automation.run_schedule(args, automation.DEFAULTS)
+        tb.assert_not_called()
+        self.assertIn('240 秒安全上限', stream.getvalue())
+
     def test_completion_preempts_thirty_minute_price_check(self):
         now = datetime(2026, 9, 8, 10)
         state = {"producing": [{"nextCollectAt": (now + timedelta(minutes=5)).isoformat()}]}

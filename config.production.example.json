@@ -2,10 +2,10 @@
   "market_production": {
     "source": "kkrb",
     "station_levels": {
-      "tech_center": null,
-      "workbench": null,
-      "pharmacy_station": null,
-      "armor_bench": null
+      "tech_center": 3,
+      "workbench": 3,
+      "pharmacy_station": 3,
+      "armor_bench": 3
     },
     "metric": "hour",
     "max_price_age_minutes": 120
@@ -13,15 +13,15 @@
   "desktop": {
     "launcher_path": "",
     "game_root": "",
-    "auto_start": false,
+    "auto_start": true,
     "wait_seconds": 240,
-    "width": 2560,
-    "height": 1600
+    "width": 1920,
+    "height": 1080
   },
   "automation": {
     "interval_minutes": 30,
     "start_delay_minutes": 0,
-    "idle_minutes": 2,
+    "idle_minutes": 1,
     "defer_when_active": true,
     "close_game_after_round": true,
     "round_purchase_limit": 1000000

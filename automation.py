@@ -22,8 +22,39 @@ from scripts.games import delta_force as game
 
 ROOT = app_root()
 DEFAULTS = {"interval_minutes": 30, "start_delay_minutes": 0,
-            "idle_minutes": 2, "close_game_after_round": True, "defer_when_active": True,
+            "idle_minutes": 1, "close_game_after_round": True, "defer_when_active": True,
             "round_purchase_limit": 1000000}
+STATION_LABELS = {
+    "tech_center": "技术中心",
+    "workbench": "工作台",
+    "pharmacy_station": "制药台",
+    "armor_bench": "防具台",
+}
+
+
+def format_idle_summary(state, sale_batches=None):
+    producing = list((state or {}).get("producing") or [])
+    pending_count = sum(1 for b in (sale_batches or {}).values()
+                        if isinstance(b, dict) and b.get("status") == "pending")
+    if producing:
+        soonest = min(
+            (item for item in producing if item.get("nextCollectAt")),
+            key=lambda item: item["nextCollectAt"],
+            default=None,
+        )
+        if soonest:
+            st_name = STATION_LABELS.get(soonest.get("station", ""), soonest.get("station", ""))
+            try:
+                due_txt = datetime.fromisoformat(soonest["nextCollectAt"]).strftime("%H:%M")
+            except ValueError:
+                due_txt = str(soonest["nextCollectAt"])
+            prod_txt = f"{len(producing)} 台生产中（最早 {due_txt} {st_name}到期）"
+        else:
+            prod_txt = f"{len(producing)} 台生产中"
+    else:
+        prod_txt = "暂无到期工位"
+    sale_txt = f"待售 {pending_count} 批暂未到卖出线" if pending_count else "待售 0 批"
+    return f"巡检完成：{prod_txt}，{sale_txt}，本轮无需启动游戏。"
 
 
 def settings():
@@ -300,9 +331,14 @@ def run_daily_cycle(options):
         prepared = prepare_recent_market(options)
     preparation_seconds = round(time.monotonic() - preparation_started, 2)
     if not prepared['gameRequired']:
-        return {**run_cycle(prepared), 'marketPreparationSeconds': preparation_seconds}
+        out = {**run_cycle(prepared), 'marketPreparationSeconds': preparation_seconds}
+        batches = game._load_production_state().get('saleBatches', {})
+        summary = format_idle_summary(out.get('state'), batches)
+        print(summary, flush=True)
+        print('@STATUS ' + json.dumps({'phase': '待机守候', 'gameActive': False, 'summary': summary}, ensure_ascii=False), flush=True)
+        return out
     assert_input_allowed()
-    print('@STATUS ' + json.dumps({'phase': '30秒后启动游戏；可随时进入工作模式', 'countdown': 30}, ensure_ascii=False), flush=True)
+    print('@STATUS ' + json.dumps({'phase': '30秒后启动游戏；可随时进入工作模式', 'countdown': 30, 'gameActive': True}, ensure_ascii=False), flush=True)
     for _ in range(120):
         assert_input_allowed()
         time.sleep(.25)
@@ -315,7 +351,7 @@ def run_daily_cycle(options):
             session.replay_dir = ROOT / 'logs' / 'replay' / datetime.now().strftime('%Y%m%d_%H%M%S_%f')
             result['replayDir'] = str(session.replay_dir.relative_to(ROOT))
         session.start()
-        print('@STATUS ' + json.dumps({'phase': '操作游戏', 'roundId': session.data['id']}, ensure_ascii=False), flush=True)
+        print('@STATUS ' + json.dumps({'phase': '操作游戏', 'roundId': session.data['id'], 'gameActive': True}, ensure_ascii=False), flush=True)
         close_when_finished = True
         try:
             if preview or trial:
@@ -361,7 +397,7 @@ def run_daily_cycle(options):
                 (folder / (datetime.now().strftime('%Y%m%d_%H%M%S_%f') + '.json')).write_text(
                     json.dumps(result, ensure_ascii=False, indent=2), encoding='utf-8')
                 print('@STATUS ' + json.dumps({'phase': result['status'], 'elapsedSeconds': result['gameOperationSeconds'],
-                                               'spent': session.data['spent'],
+                                               'spent': session.data['spent'], 'gameActive': False,
                                                'blockedStations': result.get('blockedStations', []),
                                                'warehouseFull': result.get('warehouseFull', [])}, ensure_ascii=False), flush=True)
     return result
@@ -408,8 +444,12 @@ def run_schedule(args, options):
             continue
         started = time.monotonic()
         try:
-            assert_input_allowed()
             daily = load_config().get('price_strategy', {}).get('enabled', False)
+            if not daily or windows is not None:
+                assert_input_allowed()
+            else:
+                from scripts.device_activity import require_permission
+                require_permission()
             if (options.get('workbench_preview') or options.get('workbench_trial')) and not daily:
                 raise RuntimeError('工作台预览要求启用每日策略')
             close_when_finished = options["close_game_after_round"] and not daily
@@ -428,21 +468,29 @@ def run_schedule(args, options):
             if game_exit is not None:
                 result["gameExit"] = game_exit
         except WorkMode as exc:
+            print('@STATUS ' + json.dumps({'phase': 'paused', 'gameActive': False}, ensure_ascii=False), flush=True)
             print(str(exc) + ' 调度已停止，需从面板手动恢复。', flush=True)
             return
         except UserActive as exc:
-            print(str(exc) + " 已暂停后续输入；工作模式必须手动恢复。", flush=True)
+            print('@STATUS ' + json.dumps({'phase': '等待电脑空闲', 'gameActive': False}, ensure_ascii=False), flush=True)
             if args.once or windows is not None:
+                print(str(exc) + " 本次任务已暂停。", flush=True)
                 return
-            deadline = time.monotonic() + 60
+            print(str(exc) + " 自动收菜保持开启，30 秒后复查。", flush=True)
+            deadline = time.monotonic() + 30
             continue
         except Exception as exc:
+            print('@STATUS ' + json.dumps({'phase': 'failed', 'gameActive': False}, ensure_ascii=False), flush=True)
             if windows is not None:
                 print(f"验收失败：{exc}；停止本次调度。", flush=True)
                 raise
             retry_seconds = 1800 if load_config().get('price_strategy', {}).get('enabled', False) else 60
-            print(f"本轮失败：{exc}；{retry_seconds} 秒后重新检查。", flush=True)
-            traceback.print_exc()
+            if isinstance(exc, round_runtime.RoundTimeout):
+                wait_text = f"{retry_seconds // 60} 分钟" if retry_seconds >= 60 else f"{retry_seconds} 秒"
+                print(f"本轮已达 240 秒安全上限，已保存进度并退出游戏；{wait_text}后自动继续剩余事项。", flush=True)
+            else:
+                print(f"本轮失败：{exc}；{retry_seconds} 秒后重新检查。", flush=True)
+                traceback.print_exc()
             if args.once:
                 raise
             deadline = time.monotonic() + retry_seconds

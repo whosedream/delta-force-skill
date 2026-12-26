@@ -15,8 +15,91 @@ from scripts.device_activity import assert_input_allowed
 
 DEFAULTS = {
     "launcher_path": "", "game_root": "", "auto_start": False,
-    "wait_seconds": 240, "width": 2560, "height": 1600,
+    "wait_seconds": 240, "width": 1920, "height": 1080,
 }
+
+
+def detect_game_paths():
+    """Best-effort read-only scan for installed Delta Force launcher and game root."""
+    launcher_found = ""
+    game_root_found = ""
+    client_rel = Path("DeltaForce") / "Binaries" / "Win64" / "DeltaForceClient-Win64-Shipping.exe"
+
+    def _check_game_root(candidate: Path) -> str:
+        try:
+            if (candidate / client_rel).is_file():
+                return str(candidate)
+        except OSError:
+            pass
+        return ""
+
+    try:
+        import psutil
+        for proc in psutil.process_iter(["name", "exe"]):
+            try:
+                name = (proc.info.get("name") or "").lower()
+                exe = proc.info.get("exe") or ""
+                if not exe:
+                    continue
+                exe_path = Path(exe)
+                if not launcher_found and name in ("delta_force_launcher.exe", "wegame.exe") and exe_path.is_file():
+                    launcher_found = str(exe_path)
+                    sibling = exe_path.parent.parent / "Delta Force"
+                    if not game_root_found:
+                        game_root_found = _check_game_root(sibling)
+                elif not game_root_found and name == "deltaforceclient-win64-shipping.exe":
+                    # .../Delta Force/DeltaForce/Binaries/Win64/DeltaForceClient-Win64-Shipping.exe
+                    if len(exe_path.parents) >= 4:
+                        game_root_found = _check_game_root(exe_path.parents[3])
+            except Exception:
+                continue
+    except Exception:
+        pass
+
+    drives = [f"{letter}:\\" for letter in "CDEFGH" if Path(f"{letter}:\\").exists()]
+    launcher_candidates = []
+    root_candidates = []
+    for drive in drives:
+        base = Path(drive)
+        launcher_candidates.extend([
+            base / "Delta Force" / "launcher" / "delta_force_launcher.exe",
+            base / "Program Files" / "Delta Force" / "launcher" / "delta_force_launcher.exe",
+            base / "Program Files (x86)" / "Delta Force" / "launcher" / "delta_force_launcher.exe",
+            base / "Program Files (x86)" / "WeGame" / "wegame.exe",
+            base / "Program Files" / "WeGame" / "wegame.exe",
+            base / "WeGame" / "wegame.exe",
+        ])
+        root_candidates.extend([
+            base / "Delta Force" / "Delta Force",
+            base / "Delta Force",
+            base / "Program Files" / "Delta Force" / "Delta Force",
+            base / "Program Files (x86)" / "Delta Force" / "Delta Force",
+            base / "WeGameApps" / "rail_apps" / "三角洲行动(2001918)",
+        ])
+        wegame_apps = base / "WeGameApps" / "rail_apps"
+        try:
+            if wegame_apps.is_dir():
+                for child in wegame_apps.iterdir():
+                    if child.is_dir() and ("三角洲" in child.name or "delta" in child.name.lower()):
+                        root_candidates.append(child)
+        except OSError:
+            pass
+
+    if not launcher_found:
+        for cand in launcher_candidates:
+            try:
+                if cand.is_file():
+                    launcher_found = str(cand)
+                    break
+            except OSError:
+                continue
+    if not game_root_found:
+        for cand in root_candidates:
+            found = _check_game_root(cand)
+            if found:
+                game_root_found = found
+                break
+    return {"launcher_path": launcher_found, "game_root": game_root_found}
 
 
 def _runtime_root() -> Path:
