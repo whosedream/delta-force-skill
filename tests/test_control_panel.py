@@ -217,6 +217,27 @@ class PanelTests(unittest.TestCase):
             self.assertIn('1 批结果待核对', snap['sales'])
             self.assertIn('8975', snap['sales'])
 
+    def test_zero_delta_ignored_events_are_suppressed_in_sleep_and_throttled_when_active(self):
+        panel = SimpleNamespace(
+            e2e_test=False,
+            verify_at=None,
+            game_active=False,
+            permission=Mock(automatic=True),
+            events=queue.Queue(),
+        )
+        zero_ev = {'ignoredReason': 'zero_delta_injected_move'}
+        warp_ev = {'ignoredReason': 'game_center_warp'}
+        ControlPanel.on_ignored_input(panel, zero_ev)
+        self.assertTrue(panel.events.empty())
+        panel.game_active = True
+        ControlPanel.on_ignored_input(panel, zero_ev)
+        ControlPanel.on_ignored_input(panel, zero_ev)
+        ControlPanel.on_ignored_input(panel, warp_ev)
+        items = []
+        while not panel.events.empty():
+            items.append(panel.events.get_nowait()[1]['ignoredReason'])
+        self.assertEqual(items, ['zero_delta_injected_move', 'game_center_warp'])
+
     def test_e2e_enable_starts_only_one_round(self):
         panel = SimpleNamespace(e2e_test=True, verify_at=None, save=Mock(return_value=True),
                                 permission=Mock(), process=None, monitor=Mock(), run=Mock())

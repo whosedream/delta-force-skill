@@ -246,6 +246,59 @@ class CollectionBlockerTests(unittest.TestCase):
         self.assertEqual(counts['press_key'], [])
         self.assertEqual(counts['recorded'], [])
 
+    def test_stale_ledger_mismatch_collects_untracked_without_creating_sale_batch(self):
+        image = Image.new('RGB', (1920, 1080))
+        ov_before = {
+            'success': True, 'cnuid': TEST_UID, 'screenshotPath': 'ov0.png',
+            'stationLevels': {'tech_center': 1},
+            'ocr': {'items': [{'text': '技术中心', 'box': {'x': 239, 'y': 266}},
+                              {'text': '多用途战术增高架', 'box': {'x': 209, 'y': 357}}]},
+        }
+        collect_btn = Mock(return_value={'clicked': False})
+        with game.production_account(TEST_UID), patch.multiple(game,
+            _load_production_state=Mock(return_value={'stations': {'tech_center': {
+                'itemName': 'Osight微型瞄准镜', 'outputQuantity': 1}}}),
+            _load_screenshot=Mock(return_value=image),
+            check_teqinchu_overview=Mock(return_value=ov_before),
+            check_station_complete=Mock(return_value={'stationButton': {'x': 239, 'y': 266},
+                'complete': True, 'screenshotPath': 'ov0.png'}),
+            _station_due_for_collect=Mock(return_value=(True, {})),
+            click=Mock(return_value=True),
+            click_collect_button_if_visible=collect_btn,
+            check_teqinchu_idle_slot=Mock(return_value={'success': True, 'screenshotPath': 'idle.png'}),
+            read_rapidocr_items=Mock(return_value={'items': [{'text': '多用途战术增高架'}]}),
+            _record_collected_production=Mock(),
+        ), patch.object(game.time, 'sleep'):
+            result = game.collect_station_if_complete('tech_center', ensure_window=False, overview=ov_before)
+            self.assertTrue(result['collected'])
+            self.assertIsNone(collect_btn.call_args.kwargs['expected_item_name'])
+            game._record_collected_production.assert_called_once_with('tech_center', identity_verified=False)
+
+    def test_unreadable_card_title_still_blocks_tracked_collection(self):
+        image = Image.new('RGB', (1920, 1080))
+        ov_before = {
+            'success': True, 'cnuid': TEST_UID, 'screenshotPath': 'ov0.png',
+            'stationLevels': {'tech_center': 1},
+            'ocr': {'items': [{'text': '技术中心', 'box': {'x': 239, 'y': 266}}]},
+        }
+        with game.production_account(TEST_UID), patch.multiple(game,
+            _load_production_state=Mock(return_value={'stations': {'tech_center': {
+                'itemName': 'Osight微型瞄准镜', 'outputQuantity': 1}}}),
+            _load_screenshot=Mock(return_value=image),
+            check_teqinchu_overview=Mock(return_value=ov_before),
+            check_station_complete=Mock(return_value={'stationButton': {'x': 239, 'y': 266},
+                'complete': True, 'screenshotPath': 'ov0.png'}),
+            _station_due_for_collect=Mock(return_value=(True, {})),
+            click=Mock(return_value=True),
+            read_rapidocr_items=Mock(return_value={'items': []}),
+            _record_collected_production=Mock(),
+        ):
+            result = game.collect_station_if_complete('tech_center', ensure_window=False, overview=ov_before)
+            self.assertFalse(result['collected'])
+            self.assertEqual(result['reason'], 'collection_card_name_not_verified')
+            game.click.assert_not_called()
+            game._record_collected_production.assert_not_called()
+
 
 class WarehouseRecoveryTests(unittest.TestCase):
     def setUp(self):

@@ -3213,6 +3213,40 @@ def click_collect_button_if_visible(background: bool = False, expected_item_name
     return collect_click
 
 
+_CARD_NOISE_TEXTS = frozenset({"技术中心", "工作台", "制药台", "防具台", "lv1", "lv2", "lv3", "空闲中", "空闲"})
+
+
+def _read_collection_card_names(image: Image.Image, station: Dict, ocr: Optional[Dict] = None) -> List[str]:
+    left = max(0, int(station["x"] - image.width * 0.08))
+    top = int(station["y"] + image.height * 0.06)
+    right = min(image.width, int(station["x"] + image.width * 0.13))
+    bottom = int(station["y"] + image.height * 0.10)
+
+    def _clean(raw_items):
+        cleaned = []
+        for item in raw_items:
+            norm = _normalize_ocr_match_text(item.get("text", ""))
+            if len(norm) < 2 or norm in _CARD_NOISE_TEXTS:
+                continue
+            if re.fullmatch(r"\d{1,2}[:：]\d{2}[:：]\d{2}", item.get("text", "").strip()):
+                continue
+            cleaned.append(norm)
+        return cleaned
+
+    if isinstance(ocr, dict) and ocr.get("items"):
+        in_box = [
+            item for item in ocr["items"]
+            if item.get("box")
+            and left <= item["box"]["x"] <= right
+            and top <= item["box"]["y"] <= bottom
+        ]
+        names = _clean(in_box)
+        if names:
+            return names
+    title = image.crop((left, top, right, bottom))
+    return _clean(read_rapidocr_items(title)["items"])
+
+
 def _collection_card_matches(image: Image.Image, station: Dict, item_name: str, ocr: Optional[Dict] = None) -> bool:
     # The result title is below the station heading; the badge ROI is too narrow.
     left = max(0, int(station["x"] - image.width * 0.08))
@@ -3374,22 +3408,31 @@ def collect_station_if_complete(station_name: str, background: bool = False, ens
             )
 
     card_verified = False
+    stale_card_names: List[str] = []
     if expected_name:
-        card_verified = _collection_card_matches(
-            _load_screenshot(complete["screenshotPath"]), station, expected_name, overview.get("ocr")
-        )
+        shot_img = _load_screenshot(complete["screenshotPath"])
+        card_verified = _collection_card_matches(shot_img, station, expected_name, overview.get("ocr"))
         if not card_verified:
-            return _result("collect_station", station=station_name, complete=True, collected=False,
-                           reason="collection_card_name_not_verified", steps=steps,
-                           screenshotPath=complete["screenshotPath"])
+            stale_card_names = _read_collection_card_names(shot_img, station, overview.get("ocr"))
+            if not stale_card_names:
+                return _result("collect_station", station=station_name, complete=True, collected=False,
+                               reason="collection_card_name_not_verified", steps=steps,
+                               screenshotPath=complete["screenshotPath"])
+            print(
+                f"领取核对 {station_name}：画面完成品与本地旧账本（{expected_name}）不一致，按未追踪完成品领取腾位，不记入自动出售。",
+                flush=True,
+            )
     collect_x = int(station["x"])
     collect_y = int(station["y"]) + _scale_y(_load_screenshot(complete['screenshotPath']).size, 300)
     if retry:
         round_runtime.require_transaction()
     clicked = click(collect_x, collect_y, WINDOW_TITLE, background=background)
     time.sleep(0.8)
-    collect_button = click_collect_button_if_visible(background=background, expected_item_name=expected_name,
-                                                     **({'retry': True} if retry else {}))
+    collect_button = click_collect_button_if_visible(
+        background=background,
+        expected_item_name=expected_name if card_verified else None,
+        **({'retry': True} if retry else {}),
+    )
     steps.append(collect_button)
     if collect_button.get('reason') == 'warehouse_full':
         return _result('collect_station', station=station_name, complete=True, collected=False,

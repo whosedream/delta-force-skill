@@ -424,7 +424,9 @@ def run_round(plan, *, retry_stations=None, result=None, workbench_preview=False
             if not result['production']['success']:
                 skipped = result['production'].get('skippedReasons', {})
                 if not result['production'].get('finalOverviewReady') or set(skipped.values()) != {'recipe_not_found'}:
-                    raise RuntimeError(json.dumps(result['production'], ensure_ascii=False))
+                    reason = result['production'].get('reason')
+                    detail = '；'.join(f'{k}:{v}' for k, v in skipped.items()) if skipped else (reason or 'production_failed')
+                    raise RuntimeError(f'制造未完成（{detail}），完整诊断已写入 logs/daily/')
                 station_skips.update(skipped)
                 blocked.extend(skipped)
                 print('配方列表已到底，未找到完整名称，本轮未完成：' + ', '.join(skipped), flush=True)

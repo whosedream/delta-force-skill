@@ -590,6 +590,13 @@ class ControlPanel(tk.Tk):
 
     def on_ignored_input(self, detail):
         if self.permission.automatic and not self.e2e_test and isinstance(detail, dict):
+            if detail.get('ignoredReason') == 'zero_delta_injected_move':
+                if not self.verify_at and not getattr(self, 'game_active', True):
+                    return
+                now = time.monotonic()
+                if now - getattr(self, '_last_zero_delta_log', 0.0) < 30.0:
+                    return
+                self._last_zero_delta_log = now
             self.events.put(('ignored_takeover', detail))
 
     def on_external_input(self):
