@@ -1,4 +1,4 @@
-# Delta Force Helper（三角洲行动特勤处一键收菜助手 v1.1）
+﻿# Delta Force Helper（三角洲行动特勤处一键收菜助手 v1.1）
 
 面向《三角洲行动》国服 Windows 客户端的本地桌面自动化工具：自动完成特勤处四台（技术中心、工作台、制药台、防具台）的**行情选品、到期领取、缺料补齐、续产开工、交易行条件上架**与**正常退出**。
 
@@ -16,7 +16,7 @@
 
 无需安装 Python 或 `uv`，已内置全部依赖、RapidOCR PP-OCRv6 离线模型与界面模板：
 
-1. 前往本仓库 [Releases](https://github.com/whosedream/delta-force-skill/releases) 下载最新版 `DeltaForceHelper-v1.1.0-win64.zip`。
+1. 前往本仓库 [Releases](https://github.com/whosedream/delta-force-skill/releases) 下载最新版 `DeltaForceHelper-v1.1.1-win64.zip`。
 2. 解压到本地普通目录（例如 `D:\DeltaForceHelper\`，不要放在只读目录如 `C:\Program Files`）。
 3. **双击 `DeltaForceHelper.exe`**（自动申请 UAC 管理员权限，默认启用 DirectML GPU 加速并在不支持时自动回退 CPU）。
 4. **开箱即用**：首次打开自动扫描启动器与游戏目录，默认已配好 `1920×1080`、自动启动、四台等级上限 `3`（自动按游戏内 `Lv.1–3` 适配）及空闲避让 `1` 分钟；确认路径无误后直接点 **「开启自动收菜」** 即可。
@@ -63,8 +63,8 @@ uv run python -X utf8 scripts/dev_gate.py
 # 标准 unittest 回归
 uv run python -X utf8 -m unittest discover -s tests
 
-# 本地构建独立绿色 EXE 压缩包（输出至 dist/DeltaForceHelper-v1.1.0-win64.zip）
-./build-release.ps1 -Version v1.1.0
+# 本地构建独立绿色 EXE 压缩包（输出至 dist/DeltaForceHelper-v1.1.1-win64.zip）
+./build-release.ps1 -Version v1.1.1
 ```
 
 > 本地运行产生的 `config.json`、`.env`、`logs/`、`screenshots/`、`build/`、`dist/` 均在 `.gitignore` 中排除，绝不随源码或绿色包分发。

@@ -1,4 +1,4 @@
-# 环境配置指南（SETUP）
+﻿# 环境配置指南（SETUP）
 
 本文介绍如何在 Windows 10/11 上完成 **Delta Force Helper v1.1** 的部署、游戏画面配置、配置文件填写、可选定时任务注册以及本地 EXE 打包。
 
@@ -23,10 +23,10 @@
 
 ### 方式 A：绿色免安装可执行文件（推荐普通用户）
 
-1. 从 GitHub [Releases](https://github.com/whosedream/delta-force-skill/releases) 下载 `DeltaForceHelper-v1.1.0-win64.zip`（以及可选的 `.sha256` 校验文件）。
+1. 从 GitHub [Releases](https://github.com/whosedream/delta-force-skill/releases) 下载 `DeltaForceHelper-v1.1.1-win64.zip`（以及可选的 `.sha256` 校验文件）。
 2. （可选）在 PowerShell 中核对压缩包完整性：
    ```powershell
-   Get-FileHash .\DeltaForceHelper-v1.1.0-win64.zip -Algorithm SHA256
+   Get-FileHash .\DeltaForceHelper-v1.1.1-win64.zip -Algorithm SHA256
    ```
 3. 将压缩包完整解压到**可写目录**（例如 `D:\DeltaForceHelper\`），不要放进 `C:\Program Files` 等系统只读目录，也不要只把 `.exe` 单独拖出来（需与同级 `_internal\` 目录保持在一起）。
 4. 目录结构如下：
