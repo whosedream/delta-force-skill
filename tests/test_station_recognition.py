@@ -288,6 +288,22 @@ class RecipeSelectionTests(unittest.TestCase):
                 game.prepare_materials_if_needed.assert_not_called()
                 game.click_produce_button.assert_not_called()
 
+    def test_duration_parser_never_misreads_item_model_numbers_as_countdown(self):
+        from scripts.rapidocr_reader import parse_duration_text
+
+        for bad in ("OLIGHT WARRIOR 3S战术手电", "3S", "M4A1 2S", "5.7x28mm SS190", "Lv.1"):
+            self.assertIsNone(parse_duration_text(bad), bad)
+            self.assertIsNone(game._parse_duration_text(bad), bad)
+        for text, expected in (
+            ("06:44:55", 24295),
+            ("剩余时间 08:59:58", 32398),
+            ("1小时30分20秒", 5420),
+            ("45秒", 45),
+            ("2h 15m 5s", 8105),
+        ):
+            self.assertEqual(parse_duration_text(text), expected, text)
+            self.assertEqual(game._parse_duration_text(text), expected, text)
+
 
 if __name__ == "__main__":
     unittest.main()

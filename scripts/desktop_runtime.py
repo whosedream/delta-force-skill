@@ -236,6 +236,7 @@ def ensure_game():
     launch_clicked = False
     launch_click_attempts = 0
     last_launch_click_at = 0.0
+    stuck_running_since = None
     entry_clicked = False
     card_switch_attempts = 0
     mode_play_attempts = 0
@@ -382,6 +383,7 @@ def ensure_game():
                         raise RuntimeError("启动器需要登录，请手动完成登录后重新启动任务。")
                     matches = [item for item in items if item["text"].strip() in ("开始游戏", "启动", "进入游戏")]
                     if len(matches) == 1:
+                        stuck_running_since = None
                         box = matches[0]["box"]
                         clicked = (_backend.click_launcher_client(hwnd, int(box["x"]), int(box["y"]))
                                    if _backend is not None
@@ -392,6 +394,26 @@ def ensure_game():
                         launch_click_attempts += 1
                         last_launch_click_at = time.monotonic()
                         print(f"已点击开始游戏（{launch_click_attempts}/2）；等待加载并进入大厅。", flush=True)
+                    elif not launch_click_attempts and any("游戏运行中" in text for text in texts):
+                        client_running = False
+                        if _backend is None:
+                            try:
+                                import psutil
+                                client_running = any(
+                                    (p.info.get("name") or "").lower() == "deltaforceclient-win64-shipping.exe"
+                                    for p in psutil.process_iter(["name"])
+                                )
+                            except Exception:
+                                client_running = True
+                        if client_running:
+                            stuck_running_since = None
+                        else:
+                            if stuck_running_since is None:
+                                stuck_running_since = time.monotonic()
+                            elif time.monotonic() - stuck_running_since >= 30:
+                                raise RuntimeError(
+                                    "启动器持续显示「游戏运行中」但未检测到游戏进程，请手动重启启动器后再试。"
+                                )
                     elif not entry_clicked and executable.name.lower() == "wegame.exe":
                         entries = [item for item in items if item["text"].strip() == "三角洲行动"]
                         if len(entries) == 1:

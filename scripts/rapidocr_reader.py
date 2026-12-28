@@ -84,10 +84,11 @@ def parse_duration_text(text: Optional[str]) -> Optional[int]:
             return hours * 3600 + minutes * 60 + seconds
         return None
 
-    zh_match = re.search(
-        r"(?:(\d{1,3})\s*(?:小时|小時|时|時|h|H))?\s*"
-        r"(?:(\d{1,2})\s*(?:分钟|分鐘|分|m|M))?\s*"
-        r"(?:(\d{1,2})\s*(?:秒|s|S))",
+    zh_match = re.fullmatch(
+        r"(?:(?:剩余时间|剩餘時間|制造时间|製造時間|生产时间|生產時間|耗时|耗時)\s*[:：]?\s*)?"
+        r"(?:(\d{1,3})\s*(?:小时|小時|时|時|h))?\s*"
+        r"(?:(\d{1,2})\s*(?:分钟|分鐘|分|m))?\s*"
+        r"(?:(\d{1,2})\s*(?:秒|s))?",
         cleaned,
     )
     if zh_match and any(group is not None for group in zh_match.groups()):

@@ -252,6 +252,26 @@ class DesktopRuntimeTests(unittest.TestCase):
                     desktop.ensure_game()
                 click.assert_not_called()
 
+    def test_launcher_stuck_running_without_game_client_fails_fast(self):
+        now = [0.0]
+
+        def advance(_seconds):
+            now[0] += 10.0
+
+        with patch.object(desktop, "settings", return_value=self.options), \
+             patch.object(desktop, "validate_paths", return_value=(Path("launcher.exe"), Path("client.exe"))), \
+             patch("scripts.window.get_window_info", return_value=None), \
+             patch.object(launcher, "_find_visible_window_by_process_name", return_value=1), \
+             patch.object(launcher, "_capture_hwnd", return_value=(Mock(size=(1400, 720)), None)), \
+             patch("scripts.rapidocr_reader.read_rapidocr_items",
+                   return_value={"items": [{"text": "游戏运行中"}]}), \
+             patch("psutil.process_iter", return_value=[]), \
+             patch.object(desktop.time, "monotonic", side_effect=lambda: now[0]), \
+             patch.object(desktop.time, "sleep", side_effect=advance):
+            with self.assertRaisesRegex(RuntimeError, "游戏运行中"):
+                desktop.ensure_game()
+            self.assertLess(now[0], 60.0)
+
     def test_security_prompt_stops_before_game_input(self):
         with patch.object(desktop, "settings", return_value=self.options), \
              patch.object(desktop, "validate_paths", return_value=(Path("launcher.exe"), Path("client.exe"))), \
