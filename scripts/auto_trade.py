@@ -79,23 +79,36 @@ def set_sale_quantity(quote, item_name, quantity):
     image = game._load_screenshot(quote["screenshotPath"])
     # Measured in the verified listing dialog. Every slider adjustment is re-read.
     _, slider_y, _, _ = game._resolve_sale_roi((0, 0.516, 1, 0), image)
-    x = 0.610 + 0.148 * (quantity - 1) / (quote["maxQuantity"] - 1)
+    max_quantity = quote["maxQuantity"]
+    x = 0.610 + 0.148 * (quantity - 1) / (max_quantity - 1)
     if not game._click_client_point((int(image.width * x), slider_y)):
         raise RuntimeError("无法调整上架数量。")
     time.sleep(0.5)
-    for attempt in range(3):
+    for attempt in range(4):
         quote = game.read_market_sale_detail_state()
         if normalized(quote.get("itemTitle") or "") != normalized(item_name) or type(quote.get("currentQuantity")) is not int:
             raise RuntimeError("调整数量后名称或数量无法核对。")
         if quote["currentQuantity"] == quantity:
             return quote
-        if attempt < 2 and abs(quote["currentQuantity"] - quantity) <= 2:
-            x = 0.777 if quote["currentQuantity"] < quantity else 0.588
-            if not game._click_client_point((int(image.width * x), slider_y)):
-                raise RuntimeError("无法微调上架数量。")
-            time.sleep(0.5)
-        else:
+        if attempt >= 3:
             break
+        diff = quantity - quote["currentQuantity"]
+        abs_diff = abs(diff)
+        if abs_diff > 15:
+            if attempt == 0 and max_quantity > 1:
+                x = min(0.758, max(0.610, x + 0.148 * diff / (max_quantity - 1)))
+                if not game._click_client_point((int(image.width * x), slider_y)):
+                    raise RuntimeError("无法调整上架数量。")
+                time.sleep(0.5)
+                continue
+            break
+        step_x = 0.777 if diff > 0 else 0.588
+        for step_idx in range(abs_diff):
+            if not game._click_client_point((int(image.width * step_x), slider_y)):
+                raise RuntimeError("无法微调上架数量。")
+            if step_idx + 1 < abs_diff:
+                time.sleep(0.08)
+        time.sleep(0.4)
     raise RuntimeError("未能设置并核对准确上架数量，停止。")
 
 

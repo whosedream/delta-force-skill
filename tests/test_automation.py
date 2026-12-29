@@ -514,6 +514,51 @@ class CollectionAndNavigationTests(unittest.TestCase):
                 self.assertEqual(auto_trade.set_sale_quantity(quote, '.45 ACP FMJ', 180), final_quote)
             self.assertEqual(click.call_args.args[0][1], expected_y)
 
+    def test_quantity_slider_nudges_large_stack_beyond_two_units(self):
+        image = Image.new('RGB', (1920, 1080))
+        quote = {'itemTitle': '7.62x39mm PS', 'currentQuantity': 60, 'maxQuantity': 1020,
+                 'screenshotPath': 'frame.png'}
+        after_slider = {**quote, 'currentQuantity': 177}
+        final_quote = {**quote, 'currentQuantity': 180}
+        with patch.object(game, '_load_screenshot', return_value=image), \
+             patch.object(game, '_click_client_point', return_value=True) as click, \
+             patch.object(game, 'read_market_sale_detail_state', side_effect=[after_slider, final_quote]), \
+             patch.object(auto_trade.time, 'sleep'):
+            self.assertEqual(auto_trade.set_sale_quantity(quote, '7.62x39mm PS', 180), final_quote)
+        # 1 initial slider click + 3 '+' clicks (177 -> 180).
+        self.assertEqual(click.call_count, 4)
+        self.assertEqual([c.args[0][0] for c in click.call_args_list[1:]], [int(1920 * 0.777)] * 3)
+
+    def test_quantity_slider_recenters_then_fails_closed_if_still_far(self):
+        image = Image.new('RGB', (1920, 1080))
+        quote = {'itemTitle': '7.62x39mm PS', 'currentQuantity': 60, 'maxQuantity': 3000,
+                 'screenshotPath': 'frame.png'}
+        # First slider misses by +25 (>15), recenter lands at 184 (-4 -> 4 '-' clicks -> 180).
+        with patch.object(game, '_load_screenshot', return_value=image), \
+             patch.object(game, '_click_client_point', return_value=True) as click, \
+             patch.object(game, 'read_market_sale_detail_state', side_effect=[
+                 {**quote, 'currentQuantity': 155},
+                 {**quote, 'currentQuantity': 184},
+                 {**quote, 'currentQuantity': 180},
+             ]), \
+             patch.object(auto_trade.time, 'sleep'):
+            result = auto_trade.set_sale_quantity(quote, '7.62x39mm PS', 180)
+        self.assertEqual(result['currentQuantity'], 180)
+        # 1 slider + 1 recenter slider + 4 '-' clicks.
+        self.assertEqual(click.call_count, 6)
+        self.assertEqual([c.args[0][0] for c in click.call_args_list[2:]], [int(1920 * 0.588)] * 4)
+
+        # Stuck far away even after recenter fails closed.
+        with patch.object(game, '_load_screenshot', return_value=image), \
+             patch.object(game, '_click_client_point', return_value=True), \
+             patch.object(game, 'read_market_sale_detail_state', side_effect=[
+                 {**quote, 'currentQuantity': 100},
+                 {**quote, 'currentQuantity': 100},
+             ]), \
+             patch.object(auto_trade.time, 'sleep'):
+            with self.assertRaisesRegex(RuntimeError, '准确上架数量'):
+                auto_trade.set_sale_quantity(quote, '7.62x39mm PS', 180)
+
     def test_top_navigation_capture_includes_sale_inventory_heading(self):
         image = Image.new("RGB", (1920, 1080))
         with patch.object(game, "take_screenshot", return_value="frame.png"), \
