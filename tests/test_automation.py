@@ -559,6 +559,41 @@ class CollectionAndNavigationTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, '准确上架数量'):
                 auto_trade.set_sale_quantity(quote, '7.62x39mm PS', 180)
 
+    def test_caliber_prefix_fragment_never_matches_ammo_and_bound_click_never_presses_esc(self):
+        # Truncated caliber fragments from 3x grid column splits (e.g. MK47 '7.62x39m') must not match '7.62x39mm PS'.
+        for frag in ('7.62x39', '7.62x39m', '7.62x39mm', '7.62x3'):
+            self.assertIsNone(auto_trade._caption_match_rank('7.62x39mm PS', frag), frag)
+        self.assertIsNotNone(auto_trade._caption_match_rank('7.62x39mm PS', '7.62x39mm PS'))
+
+        # Clicking a bound item that fails to open the modal (modalOpen=False) must NOT press Esc,
+        # and must continue to open the next sellable tile on the same page.
+        image = Image.new('RGB', (1920, 1080))
+        overview = [{'text': '请选择要上架的道具'}, {'text': '上架数量0/9'}]
+        page_items = [
+            {'text': 'GN 久战重型夜视头盔', 'box': {'x': 100, 'y': 100, 'width': 80}},
+            {'text': 'GN 久战重型夜视头盔', 'box': {'x': 100, 'y': 260, 'width': 80}},
+        ]
+        bound_quote = {'modalOpen': False, 'itemTitle': '35.0/35.0', 'lowestPrice': None, 'maxQuantity': None}
+        sellable_quote = {
+            'modalOpen': True, 'itemTitle': 'GN 久战重型夜视头盔',
+            'currentQuantity': 1, 'maxQuantity': 1, 'expectedIncome': 250000,
+            'screenshotPath': 'frame.png',
+        }
+        with patch.object(auto_trade, 'open_sale_overview', return_value=(image, overview, 'overview.png')), \
+             patch.object(auto_trade, 'inventory_scroll_position', return_value=(0, 10)), \
+             patch.object(game, 'take_screenshot', return_value='frame.png'), \
+             patch.object(game, '_load_screenshot', return_value=image), \
+             patch.object(game, 'read_rapidocr_items', return_value={'items': page_items}), \
+             patch.object(game, 'scroll', return_value=True), \
+             patch.object(game, '_click_client_point', return_value=True) as click, \
+             patch.object(game, 'press_key') as press_key, \
+             patch.object(game, 'read_market_sale_detail_state', side_effect=[bound_quote, sellable_quote]), \
+             patch.object(auto_trade.time, 'sleep'):
+            result = auto_trade.open_sale_dialog('GN 久战重型夜视头盔', 1)
+        self.assertEqual(result, sellable_quote)
+        self.assertEqual(click.call_count, 2)
+        press_key.assert_not_called()
+
     def test_top_navigation_capture_includes_sale_inventory_heading(self):
         image = Image.new("RGB", (1920, 1080))
         with patch.object(game, "take_screenshot", return_value="frame.png"), \

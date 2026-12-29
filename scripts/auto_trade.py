@@ -162,7 +162,7 @@ def _caption_match_rank(item_name, text):
     if caption.isdigit():
         return None
     caliber, _ = _parse_ammo_caliber(item_name)
-    if caliber and caption in (caliber, caliber + "mm"):
+    if caliber and (caption in (caliber, caliber + "mm") or (caliber + "mm").startswith(caption)):
         return None
     if len(caption) >= 3 and target.startswith(caption):
         return 1
@@ -410,6 +410,11 @@ def open_sale_dialog(item_name, quantity, *, scan=None):
                 if type(quote.get("maxQuantity")) is not int or quote["maxQuantity"] <= 0:
                     raise RuntimeError("无法识别当前物品堆叠的可售数量。")
                 return set_sale_quantity(quote, item_name, min(quantity, quote["maxQuantity"]))
+            if quote.get("modalOpen") is False:
+                # Clicking a bound/unsellable item leaves the sell overview open
+                # with a toast ("绑定状态的物品不可上架"). Never press Esc here or
+                # we would exit the market to the lobby and corrupt the scan.
+                continue
             if quote.get("itemTitle") is None:
                 game.press_key("esc")
                 time.sleep(0.5)

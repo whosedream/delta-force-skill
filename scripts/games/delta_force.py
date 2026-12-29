@@ -4178,9 +4178,18 @@ def read_market_sale_detail_state() -> Dict:
         if "上架物品" in (header.get("text") or ""):
             single_item = True
             current_quantity = max_quantity = used_slots = 1
+    header_text = header.get("text")
+    modal_open = bool(
+        "上架物品" in (header_text or "")
+        or lowest.get("text")
+        or quantity.get("text")
+        or slots.get("text")
+    )
     return _result(
         "read_market_sale_detail_state",
         success=bool(title.get("text") or quantity.get("text") or slots.get("text")),
+        headerText=header_text,
+        modalOpen=modal_open,
         itemTitle=title.get("text"),
         lowestPriceText=lowest.get("text"),
         lowestPrice=_extract_last_int(lowest.get("text")),
