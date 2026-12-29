@@ -181,7 +181,18 @@ def _activate_hwnd(hwnd: int) -> bool:
     if win32gui.IsIconic(hwnd):
         win32gui.ShowWindow(hwnd, win32con.SW_RESTORE)
         time.sleep(0.2)
-    if win32gui.GetForegroundWindow() != hwnd:
+    fg = win32gui.GetForegroundWindow()
+    if fg != hwnd:
+        if fg:
+            try:
+                fg_class = win32gui.GetClassName(fg)
+                fg_title = win32gui.GetWindowText(fg)
+            except Exception:
+                fg_class, fg_title = "", ""
+            if fg_class == "XamlExplorerHostIslandWindow" and fg_title in ("任务视图", "Task View"):
+                press_key("esc", delay_ms=30)
+                time.sleep(0.3)
+                assert_input_allowed()
         # Tagged input releases Windows' foreground lock after the idle check.
         press_key("alt", delay_ms=30)
         assert_input_allowed()
@@ -211,6 +222,13 @@ def _capture_hwnd(hwnd: int):
         rect = get_window_client_rect_dwm(hwnd)
     except pywintypes.error as exc:
         if exc.winerror in (6, 1400):
+            try:
+                if win32gui.IsWindow(hwnd):
+                    fg = win32gui.GetForegroundWindow()
+                    fg_title = win32gui.GetWindowText(fg) if fg else ""
+                    print(f"启动器窗口 {hwnd} 切前台被系统拒绝（当前前台：{fg_title or fg}），等待重试。", flush=True)
+            except Exception:
+                pass
             return None, None
         raise
     if not rect:

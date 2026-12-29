@@ -79,6 +79,18 @@ class DesktopRuntimeTests(unittest.TestCase):
         key.assert_called_once_with("alt", delay_ms=30)
         focus.assert_called_once_with(1)
 
+    def test_task_view_overlay_is_dismissed_before_activating_launcher(self):
+        with patch.object(launcher.win32gui, "IsIconic", return_value=False), \
+             patch.object(launcher.win32gui, "GetForegroundWindow", side_effect=[99, 1]), \
+             patch.object(launcher.win32gui, "GetClassName", return_value="XamlExplorerHostIslandWindow"), \
+             patch.object(launcher.win32gui, "GetWindowText", return_value="任务视图"), \
+             patch.object(launcher.win32gui, "SetForegroundWindow") as focus, \
+             patch("scripts.keyboard.press_key") as key, \
+             patch.object(launcher.time, "sleep"):
+            self.assertTrue(launcher._activate_hwnd(1))
+        self.assertEqual(key.call_args_list, [call("esc", delay_ms=30), call("alt", delay_ms=30)])
+        focus.assert_called_once_with(1)
+
     def test_failed_activation_does_not_capture_another_app(self):
         with patch.object(launcher, "_activate_hwnd", return_value=False), \
              patch.object(launcher, "capture_screen_rect") as capture:
