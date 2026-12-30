@@ -3528,7 +3528,14 @@ def collect_station_if_complete(station_name: str, background: bool = False, ens
             steps.append(overview)
             path = overview["screenshotPath"]
             if overview["success"]:
-                returned = bool(overview.get("cnuid") and overview["cnuid"] == _active_cnuid.get())
+                if overview.get("cnuid") is None:
+                    # Top CNUID/navigation bar can still be sliding in immediately after
+                    # dismissing the reward overlay. Re-capture once without extra input.
+                    time.sleep(0.8)
+                    overview = check_teqinchu_overview()
+                    steps.append(overview)
+                    path = overview["screenshotPath"]
+                returned = bool(overview.get("success") and overview.get("cnuid") and overview["cnuid"] == _active_cnuid.get())
                 break
         if not returned:
             return _result("collect_station", station=station_name, complete=True, collected=False,

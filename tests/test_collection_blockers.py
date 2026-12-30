@@ -299,6 +299,36 @@ class CollectionBlockerTests(unittest.TestCase):
             game.click.assert_not_called()
             game._record_collected_production.assert_not_called()
 
+    def test_post_reward_overview_missing_cnuid_settles_once_before_failing(self):
+        # 2026-12-30 14:37:17: all 4 stations visible after Space while top CNUID bar is still sliding in.
+        reward = [{'text': '获得奖励', 'box': {'x': 958, 'y': 251}}, {'text': '继续', 'box': {'x': 976, 'y': 1032}}]
+        ov_before = {'success': True, 'cnuid': TEST_UID, 'screenshotPath': 'before.png', 'ocr': {'items': []}}
+        ov_sliding = {'success': True, 'cnuid': None, 'screenshotPath': 'sliding.png', 'ocr': {'items': []},
+                      'stationLevels': {'tech_center': 1}}
+        ov_settled = {'success': True, 'cnuid': TEST_UID, 'screenshotPath': 'settled.png', 'ocr': {'items': []},
+                      'stationLevels': {'tech_center': 1}}
+        with game.production_account(TEST_UID), patch.multiple(game,
+            _load_production_state=Mock(return_value={'stations': {}}),
+            _load_screenshot=Mock(return_value=Image.new('RGB', (1920, 1080))),
+            check_teqinchu_overview=Mock(side_effect=[ov_before, ov_sliding, ov_settled]),
+            check_station_complete=Mock(return_value={'stationButton': {'x': 239, 'y': 266},
+                'complete': True, 'screenshotPath': 'before.png'}),
+            click_collect_button_if_visible=Mock(return_value={'clicked': False}),
+            check_teqinchu_idle_slot=Mock(side_effect=[
+                {'success': False, 'screenshotPath': 'reward.png'},
+                {'success': True, 'screenshotPath': 'settled.png', 'idleSlotFound': True},
+            ]),
+            read_rapidocr_items=Mock(return_value={'items': reward}),
+            take_screenshot=Mock(return_value='sliding.png'),
+            press_key=Mock(return_value=True),
+            click=Mock(return_value=True),
+            _record_collected_production=Mock(),
+        ), patch.object(game.time, 'sleep'):
+            result = game.collect_station_if_complete('tech_center', ensure_window=False)
+            self.assertTrue(result['collected'])
+            self.assertEqual([c.args[0] for c in game.press_key.call_args_list], ['space'])
+            self.assertEqual(game.check_teqinchu_overview.call_count, 3)
+
 
 class WarehouseRecoveryTests(unittest.TestCase):
     def setUp(self):
